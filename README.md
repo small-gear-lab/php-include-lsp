@@ -69,7 +69,7 @@ from an older build is replaced by the next client that talks to it.
 ```
 php-include-lsp [lsp] [args]          the LSP proxy (stdio); args go to Intelephense, for example --stdio
 php-include-lsp mcp                   the MCP server for the include index (stdio)
-php-include-lsp lsp-mcp --workspace DIR [args]   the MCP adapter for an LSP server (stdio)
+php-include-lsp lsp-mcp --workspace DIR... [args]   the MCP adapter for an LSP server (stdio)
 php-include-lsp daemon                run the daemon in the foreground (normally it is started on demand)
 php-include-lsp ensure                make sure an up-to-date daemon is running (for editor clients)
 php-include-lsp init --root-const NAME ...       generate the mapping file of a repository
@@ -252,16 +252,23 @@ that file. The first call waits for the Intelephense index.
 
 ```sh
 codex mcp add php-lsp --env CLAUDE_PLUGIN_ROOT=<dir with .lsp.json> -- \
-  /path/to/target/release/php-include-lsp lsp-mcp --workspace <repository>/webroot
+  /path/to/target/release/php-include-lsp lsp-mcp --workspace <repository>/webroot --workspace <another repository>/webroot
 codex mcp add php-include -- /path/to/target/release/php-include-lsp mcp
 ```
 
 `lsp-mcp` fills in what a client such as Codex does not pass: `INTELEPHENSE_BIN` and its directory in `PATH`, the licence file
 (`~/.config/intelephense/licence.txt` when it exists), a separate index directory (`~/.cache/php-lsp-mcp`, so that it does not
 collide with another Intelephense), and `php-include-lsp lsp --stdio` as the language server. `CLAUDE_PLUGIN_ROOT` is still needed: the
-proxy reads `.lsp.json` and `proxy.json` from it. The flags of `php-lsp-mcp` itself are `--workspace`, `--lsp-command`,
-`--storage-path`, `--licence-key` and, after `--`, the arguments of the language server. The workspace is fixed per server; register
-one per repository.
+proxy reads `.lsp.json` and `proxy.json` from it. The flags of `php-lsp-mcp` itself are `--workspace` (more than once for several
+workspaces), `--lsp-command`, `--storage-path`, `--licence-key`, `--idle-secs` and, after `--`, the arguments of the language server.
+
+With several workspaces (the first one is the default), a call picks its workspace by its `workspace` argument (the whole path of the
+root, or the name of its directory). Without it, the `file` decides: an absolute path belongs to the deepest workspace above it, a
+relative path to the first workspace where the file exists. A call with neither (`references` with only a `symbol`) goes to the default
+workspace. The language server of the default workspace starts with the server; the others start with the first call that concerns
+them. Every one is stopped after `--idle-secs` (900 by default, 0 keeps them) without a call, and started again by the next one; its
+index stays on disk. Each workspace has an index directory of its own below `--storage-path`. The tool `workspaces` lists the
+workspaces and what their language servers are doing.
 
 ## Editor clients (Neovim)
 

@@ -309,6 +309,12 @@ impl LspClient {
 		&self.root
 	}
 
+	/// Whether the language server process is still running.
+	#[must_use]
+	pub fn is_alive(&self) -> bool {
+		!self.shared.dead.load(Ordering::SeqCst)
+	}
+
 	/// Send a request and wait for its reply.
 	///
 	/// # Errors

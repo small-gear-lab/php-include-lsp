@@ -5,7 +5,7 @@
 //!   php-include-lsp daemon           the resident daemon (normally started on demand)          (php-include-daemon)
 //!   php-include-lsp ensure           make sure an up-to-date daemon is running (for editor clients)
 //!   php-include-lsp init [args]      generate the mapping file of a repository (see `init --help`)
-//!   php-include-lsp lsp-mcp --workspace DIR [args]
+//!   php-include-lsp lsp-mcp --workspace DIR... [args]
 //!                                    read-only MCP server for definition / references / hover / diagnostics (php-lsp-mcp)
 //!
 //! Without a subcommand the arguments are those of `lsp`, so that a `.lsp.json` that names this binary needs only `--stdio`.
@@ -26,7 +26,7 @@ const USAGE: &str = "php-include-lsp: an LSP front-end for Intelephense that und
   php-include-lsp daemon           the resident daemon (normally started on demand by lsp / mcp)
   php-include-lsp ensure           make sure an up-to-date daemon is running (for editor clients)
   php-include-lsp init [args]      generate the mapping file of a repository (see `init --help`)
-  php-include-lsp lsp-mcp --workspace DIR [args]
+  php-include-lsp lsp-mcp --workspace DIR... [args]
                                    read-only MCP server (stdio) for definition / references / hover / diagnostics, for clients
                                    without LSP support (Codex). See the README.
 

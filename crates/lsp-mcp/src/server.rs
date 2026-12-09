@@ -13,11 +13,13 @@ use serde_json::{Value, json};
 
 use lsp_client::{LspClient, uri_to_path};
 
+use crate::workspaces::{State, Workspaces};
+
 const DEFAULT_LIMIT: usize = 300;
 
 #[derive(Clone)]
 pub struct PhpLspServer {
-	client: Arc<LspClient>,
+	workspaces: Arc<Workspaces>,
 	tool_router: ToolRouter<Self>,
 }
 
@@ -29,6 +31,8 @@ struct PositionArgs {
 	line: u32,
 	/// 桁番号（1 始まり）
 	column: u32,
+	/// 対象のワークスペース（ルートのパス、またはディレクトリ名）。省略すると、file のパスで決まる。file も無いときは、最初のワークスペース
+	workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -43,6 +47,8 @@ struct ReferencesArgs {
 	column: Option<u32>,
 	/// 返す件数の上限。省略時は 300
 	limit: Option<usize>,
+	/// 対象のワークスペース（ルートのパス、またはディレクトリ名）。省略すると、file のパスで決まる。file も無いときは、最初のワークスペース
+	workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -51,12 +57,16 @@ struct QueryArgs {
 	query: String,
 	/// 返す件数の上限。省略時は 300
 	limit: Option<usize>,
+	/// 対象のワークスペース（ルートのパス、またはディレクトリ名）。省略すると、file のパスで決まる。file も無いときは、最初のワークスペース
+	workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FileArgs {
 	/// ファイルのパス（絶対パス、またはワークスペースからの相対パス）
 	file: String,
+	/// 対象のワークスペース（ルートのパス、またはディレクトリ名）。省略すると、file のパスで決まる。file も無いときは、最初のワークスペース
+	workspace: Option<String>,
 }
 
 fn internal_error(error: impl std::fmt::Display) -> McpError {
@@ -165,11 +175,24 @@ async fn name_column(path: &str, line0: usize, name: &str) -> Option<usize> {
 }
 
 impl PhpLspServer {
-	pub fn new(client: Arc<LspClient>) -> Self {
+	pub fn new(workspaces: Arc<Workspaces>) -> Self {
 		Self {
-			client,
+			workspaces,
 			tool_router: Self::php_lsp_tool_router(),
 		}
+	}
+
+	/// The language server of the workspace a question is about (started if need be).
+	async fn client_for(
+		&self,
+		workspace: Option<&str>,
+		file: Option<&str>,
+	) -> Result<Arc<LspClient>, McpError> {
+		let index = self
+			.workspaces
+			.pick(workspace, file)
+			.map_err(|message| McpError::invalid_params(message, None))?;
+		self.workspaces.client(index).await.map_err(internal_error)
 	}
 
 	fn position_params(uri: &str, line: u32, column: u32) -> Value {
@@ -186,11 +209,13 @@ impl PhpLspServer {
 		&self,
 		Parameters(args): Parameters<ReferencesArgs>,
 	) -> Result<CallToolResult, McpError> {
+		let client = self
+			.client_for(args.workspace.as_deref(), args.file.as_deref())
+			.await?;
 		let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-		self.client.wait_ready().await;
+		client.wait_ready().await;
 		let (uri, line, column) = if let Some(symbol) = args.symbol.as_deref() {
-			let found = self
-				.client
+			let found = client
 				.request("workspace/symbol", json!({"query": symbol}))
 				.await
 				.map_err(internal_error)?;
@@ -208,8 +233,7 @@ impl PhpLspServer {
 				.to_owned();
 			let start = &pick["location"]["range"]["start"];
 			let path = uri_to_path(&uri);
-			self
-				.client
+			client
 				.ensure_open(Path::new(&path))
 				.await
 				.map_err(internal_error)?;
@@ -230,8 +254,7 @@ impl PhpLspServer {
 				));
 			};
 			(
-				self
-					.client
+				client
 					.ensure_open(Path::new(file))
 					.await
 					.map_err(internal_error)?,
@@ -241,16 +264,11 @@ impl PhpLspServer {
 		};
 		let mut params = Self::position_params(&uri, line, column);
 		params["context"] = json!({"includeDeclaration": true});
-		let result = self
-			.client
+		let result = client
 			.request("textDocument/references", params)
 			.await
 			.map_err(internal_error)?;
-		Ok(text_result(format_locations(
-			&result,
-			self.client.root(),
-			limit,
-		)))
+		Ok(text_result(format_locations(&result, client.root(), limit)))
 	}
 
 	#[rmcp::tool(
@@ -260,14 +278,15 @@ impl PhpLspServer {
 		&self,
 		Parameters(args): Parameters<PositionArgs>,
 	) -> Result<CallToolResult, McpError> {
-		self.client.wait_ready().await;
-		let uri = self
-			.client
+		let client = self
+			.client_for(args.workspace.as_deref(), Some(args.file.as_str()))
+			.await?;
+		client.wait_ready().await;
+		let uri = client
 			.ensure_open(Path::new(&args.file))
 			.await
 			.map_err(internal_error)?;
-		let result = self
-			.client
+		let result = client
 			.request(
 				"textDocument/definition",
 				Self::position_params(&uri, args.line, args.column),
@@ -276,7 +295,7 @@ impl PhpLspServer {
 			.map_err(internal_error)?;
 		Ok(text_result(format_locations(
 			&result,
-			self.client.root(),
+			client.root(),
 			DEFAULT_LIMIT,
 		)))
 	}
@@ -288,14 +307,15 @@ impl PhpLspServer {
 		&self,
 		Parameters(args): Parameters<PositionArgs>,
 	) -> Result<CallToolResult, McpError> {
-		self.client.wait_ready().await;
-		let uri = self
-			.client
+		let client = self
+			.client_for(args.workspace.as_deref(), Some(args.file.as_str()))
+			.await?;
+		client.wait_ready().await;
+		let uri = client
 			.ensure_open(Path::new(&args.file))
 			.await
 			.map_err(internal_error)?;
-		let result = self
-			.client
+		let result = client
 			.request(
 				"textDocument/hover",
 				Self::position_params(&uri, args.line, args.column),
@@ -312,14 +332,15 @@ impl PhpLspServer {
 		&self,
 		Parameters(args): Parameters<FileArgs>,
 	) -> Result<CallToolResult, McpError> {
-		self.client.wait_ready().await;
-		let uri = self
-			.client
+		let client = self
+			.client_for(args.workspace.as_deref(), Some(args.file.as_str()))
+			.await?;
+		client.wait_ready().await;
+		let uri = client
 			.ensure_open(Path::new(&args.file))
 			.await
 			.map_err(internal_error)?;
-		let result = self
-			.client
+		let result = client
 			.request(
 				"textDocument/documentSymbol",
 				json!({"textDocument": {"uri": uri}}),
@@ -360,10 +381,10 @@ impl PhpLspServer {
 		&self,
 		Parameters(args): Parameters<QueryArgs>,
 	) -> Result<CallToolResult, McpError> {
-		self.client.wait_ready().await;
+		let client = self.client_for(args.workspace.as_deref(), None).await?;
+		client.wait_ready().await;
 		let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-		let result = self
-			.client
+		let result = client
 			.request("workspace/symbol", json!({"query": args.query}))
 			.await
 			.map_err(internal_error)?;
@@ -372,7 +393,7 @@ impl PhpLspServer {
 		let mut lines: Vec<String> = list
 			.iter()
 			.filter_map(|s| {
-				let place = format_location(&s["location"], self.client.root())?;
+				let place = format_location(&s["location"], client.root())?;
 				Some(format!(
 					"{} {} {place}",
 					kind_name(s["kind"].as_i64().unwrap_or(0)),
@@ -391,17 +412,41 @@ impl PhpLspServer {
 		}))
 	}
 
+	#[rmcp::tool(
+		description = "このサーバーが扱うワークスペースの一覧と、それぞれの言語サーバーの状態（起動中・停止中）を返す。最初のものが既定"
+	)]
+	async fn workspaces(&self) -> Result<CallToolResult, McpError> {
+		let lines: Vec<String> = self
+			.workspaces
+			.states()
+			.into_iter()
+			.enumerate()
+			.map(|(index, (root, state))| {
+				let state = match state {
+					State::Stopped => "停止中".to_owned(),
+					State::Starting => "起動中".to_owned(),
+					State::Running { idle } => format!("動作中（{} 秒前に使った）", idle.as_secs()),
+				};
+				let default = if index == 0 { "（既定）" } else { "" };
+				format!("{}{default} {state}", root.display())
+			})
+			.collect();
+		Ok(text_result(lines.join("\n")))
+	}
+
 	#[rmcp::tool(description = "ファイルの診断（警告・エラー）を返す")]
 	async fn diagnostics(
 		&self,
 		Parameters(args): Parameters<FileArgs>,
 	) -> Result<CallToolResult, McpError> {
-		let uri = self
-			.client
+		let client = self
+			.client_for(args.workspace.as_deref(), Some(args.file.as_str()))
+			.await?;
+		let uri = client
 			.ensure_open(Path::new(&args.file))
 			.await
 			.map_err(internal_error)?;
-		let result = self.client.diagnostics(&uri).await;
+		let result = client.diagnostics(&uri).await;
 		let lines: Vec<String> = result
 			.as_array()
 			.map(|items| {
@@ -444,8 +489,20 @@ impl PhpLspServer {
 #[rmcp::tool_handler(router = self.tool_router)]
 impl ServerHandler for PhpLspServer {
 	fn get_info(&self) -> ServerConfig {
+		let roots: Vec<String> = self
+			.workspaces
+			.roots()
+			.enumerate()
+			.map(|(index, root)| {
+				if index == 0 {
+					format!("{}（既定）", root.display())
+				} else {
+					root.display().to_string()
+				}
+			})
+			.collect();
 		ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-			.with_instructions("PHP（Intelephense）の定義・参照・型・診断を返す、読み取り専用のサーバー。最初の問い合わせは、索引ができるまで待つので時間がかかる。")
+			.with_instructions(format!("PHP（Intelephense）の定義・参照・型・診断を返す、読み取り専用のサーバー。最初の問い合わせは、索引ができるまで待つので時間がかかる。ワークスペース: {}。ツールの workspace で選ぶ（省略すると、file のパスで決まる）。", roots.join("、")))
 			.with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
 	}
 }

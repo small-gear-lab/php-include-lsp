@@ -36,3 +36,4 @@ jobs:
       - run: cargo build --release --workspace --locked
       - run: python3 test/daemon_test.py
       - run: python3 test/mcp_test.py
+      - run: python3 test/lsp_mcp_test.py
