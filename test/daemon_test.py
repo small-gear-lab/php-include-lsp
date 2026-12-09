@@ -7,8 +7,7 @@ tmp = tempfile.mkdtemp()
 os.environ.update(XDG_RUNTIME_DIR=os.path.join(tmp, 'run'), PHP_INCLUDE_LSP_IDLE='14', PHP_INCLUDE_LSP_POLL='0.5',
                   PHP_INCLUDE_LSP_BUILD_DELAY_MS='150')  # a slow build, so that the test can ask while it is in progress
 os.makedirs(os.environ['XDG_RUNTIME_DIR'])
-sys.path.insert(0, os.path.join(here, '..', 'bin'))
-import daemon_client as c
+import daemon_client as c  # the helper next to this test
 
 
 def make_repo(name, files):

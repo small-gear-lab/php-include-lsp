@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Include expression resolution: __DIR__ / __FILE__ / dirname(...) forms, on a temporary repository."""
 import os, sys, tempfile
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'reference'))
 import inject
 
 root = os.path.realpath(tempfile.mkdtemp())

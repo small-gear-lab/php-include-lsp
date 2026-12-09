@@ -2,6 +2,7 @@
 """MCP server test: drive `php-include-lsp mcp` over stdio against a temporary repository."""
 import json, os, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(here, '..', 'target', 'release', 'php-include-lsp')
 tmp = tempfile.mkdtemp()
 env = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(tmp, 'run'), PHP_INCLUDE_LSP_POLL='0.5', PHP_INCLUDE_LSP_IDLE='20',
            PHP_INCLUDE_LSP_BUILD_DELAY_MS='300', PHP_INCLUDE_LSP_READY_WAIT='1')  # a slow build, to see a provisional answer
@@ -15,7 +16,7 @@ w('main.php', "<?php\n$x = 1;\ninclude ROOT . '/part.php';\n")
 w('part.php', "<?php\necho $x;\ninclude ROOT . '/leaf.php';\n")
 w('leaf.php', "<?php\necho $x, $nope;\n")
 
-p = subprocess.Popen([sys.executable, os.path.join(here, '..', 'bin', 'php-include-lsp'), 'mcp'], cwd=repo, env=env,
+p = subprocess.Popen([BIN, 'mcp'], cwd=repo, env=env,
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n = [0]
 INIT = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '0'}}
@@ -52,7 +53,7 @@ for i in range(400):
     open(os.path.join(big, f'f{i}.php'), 'w').write('<?php\n$v = 1;\n')
 open(os.path.join(big, 'main.php'), 'w').write("<?php\ninclude ROOT . '/part.php';\n")
 open(os.path.join(big, 'part.php'), 'w').write("<?php\n")
-p = subprocess.Popen([sys.executable, os.path.join(here, '..', 'bin', 'php-include-lsp'), 'mcp'], cwd=big, env=env,
+p = subprocess.Popen([BIN, 'mcp'], cwd=big, env=env,
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n[0] = 0
 hello()
@@ -66,7 +67,7 @@ while True:
     assert time.time() - t0 < 20, 'the answer stays provisional'
 assert not err and 'exact     main.php:2' in t, t
 p.stdin.close(); p.wait(timeout=10)
-subprocess.run([sys.executable, os.path.join(here, '..', 'bin', 'php-include-lsp'), 'help'], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([BIN, 'help'], check=True, stdout=subprocess.DEVNULL)
 os.environ.update(env)
-sys.path.insert(0, os.path.join(here, '..', 'bin')); import daemon_client as c; c.call('shutdown')
+import daemon_client as c; c.call('shutdown')
 print('OK')

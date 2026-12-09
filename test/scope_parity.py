@@ -5,7 +5,7 @@ Parity check of the Rust port (crates/php-scope):
   test/scope_parity.py FILE... > py.txt; target/release/scope_scan FILE... > rs.txt; diff py.txt rs.txt
 """
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'reference'))
 import scope_ts
 
 for path in sys.argv[1:]:

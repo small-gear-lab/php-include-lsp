@@ -2,7 +2,7 @@
 """Checks bin/scope.py (variable definitions, scopes, include statements) and bin/index.py (reverse index, inheritance).
 usage: scope_test.py   (no dependencies; builds a small repository in a temporary directory)"""
 import os, sys, tempfile
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'reference'))
 import scope, index
 backends = [scope]
 try:

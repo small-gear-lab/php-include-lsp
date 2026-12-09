@@ -5,7 +5,7 @@ Parity check of the Rust port (crates/include-index):
   test/index_parity.py ROOT > py.txt; target/release/index_probe ROOT > rs.txt; diff py.txt rs.txt
 """
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'reference'))
 import index, scope_ts
 
 def flow(r):

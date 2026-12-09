@@ -5,7 +5,7 @@ Parity check of the Rust port (crates/include-resolver):
   test/inject_parity.py FILE... > py.txt; target/release/inject-scan FILE... > rs.txt; diff py.txt rs.txt
 """
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'reference'))
 import inject
 
 for path in sys.argv[1:]:

@@ -21,28 +21,25 @@ Everything else is passed through to Intelephense untouched.
 
 ## Layout
 
-- `bin/php-include-lsp`: the single entry point, `php-include-lsp {lsp|mcp|daemon|init}` (without a subcommand: `lsp`)
-- `bin/lsp_proxy.py`: the LSP proxy (Python, stdio). Starts Intelephense, answers configuration requests, runs the second version
-- `bin/php-include-lsp-init`: (`php-include-lsp init`) generates the mapping file of a repository from its `define()` calls
-- `bin/inject.py`: the mapping file and the include expression resolver
-- `bin/index.py`: the reverse include index and variable scope inheritance
-- `bin/daemon_client.py`: the client of the resident daemon (the Rust `php-include-daemon`); starts it on demand and replaces an outdated one
-- `bin/scope_ts.py`: the same extraction (variable definitions, scopes, include statements) from the tree-sitter syntax tree
-- `bin/scope.py`: a small regex lexer with the same output, used when tree-sitter is not installed
-- `crates/`: the Rust workspace (`cargo build --release`), which is replacing the Python code step by step. Each crate is a port that
-  is checked against the Python code on a real repository (`test/*_parity.py` next to the crate's `*_scan` / `*_probe` tool):
+- `crates/php-include-lsp`: the one binary, `php-include-lsp {lsp|mcp|daemon|ensure|init|lsp-mcp}` (without a subcommand: `lsp`, the LSP proxy:
+  it starts Intelephense, answers configuration requests, runs the second version, and asks the daemon). There is no wrapper
+  script: `.lsp.json` and `.mcp.json` name `target/release/php-include-lsp` itself. `init` generates the mapping file of a repository
+  from its `define()` calls.
+- `reference/`: the Python code that the crates were ported from (`inject.py`, `index.py`, `scope_ts.py`, `scope.py`). It is no longer
+  run by anything; the `test/*_parity.py` scripts use it as the reference that the Rust output is compared with.
+- `crates/`: the Rust workspace (`cargo build --release`). Each part is a port that was checked against the Python code in `reference/`
+  on a real repository (`test/*_parity.py` next to the crate's `*_scan` / `*_probe` tool):
   - `include-resolver` (port of `inject.py`), `php-scope` (port of `scope_ts.py`), `include-index` (port of `index.py`: the reverse
     index, the variable flow, the include trees; the syntax trees are read on several threads, each file once, the biggest first)
   - `include-daemon` (`php-include-daemon`): the resident daemon, see below
   - `include-client`: the client of the daemon (starts it on demand, replaces an outdated one); `include-mcp` (`php-include-mcp`): the MCP server
     that exposes the index as tools, see "MCP server" (a port of the Python `mcp_server.py`, which is gone)
   - `lsp-client` and `lsp-mcp` (`php-lsp-mcp`): the MCP adapter for clients without LSP support (Codex), see below
-- `test/`: `scope_test.py` (no dependencies), `diag.py` (diagnostic counts per code), `smoke.py` (LSP smoke test)
+- `test/`: the tests (see "Tests"); `daemon_client.py` there is a small client of the daemon for them
 
-Requires Python 3.9+ and the `intelephense` npm package (a Premium licence key is optional; it enables the paid features).
-
-Variable scopes are read with [tree-sitter-php](https://github.com/tree-sitter/tree-sitter-php) when it is installed, and with a
-regex lexer (`bin/scope.py`, no dependencies, less accurate) otherwise:
+Requires a Rust toolchain (`cargo build --release` builds every binary into `target/release/`) and the `intelephense` npm package (a
+Premium licence key is optional; it enables the paid features). Python 3.9+ is needed only by the tests and by `reference/`; the
+reference reads variable scopes with tree-sitter-php, which is installed with:
 
 ```
 pip install --target lib -r requirements.txt     # run in the repository root; lib/ is git-ignored and found automatically
@@ -52,7 +49,7 @@ pip install --target lib -r requirements.txt     # run in the repository root; l
 
 The proxy reads its configuration from `$CLAUDE_PLUGIN_ROOT` (set by Claude Code) or `~/.config/php-include-lsp/`:
 
-- `.lsp.json`: one server entry whose `command` is `bin/php-include-lsp`; `initializationOptions` (licence key or path to a
+- `.lsp.json`: one server entry whose `command` is `target/release/php-include-lsp` (with the argument `--stdio`); `initializationOptions` (licence key or path to a
   file holding it, `storagePath`), `settings` (the `intelephense.*` settings), `env` (for example `INTELEPHENSE_BIN`)
 - `proxy.json` (optional):
   ```json
@@ -74,7 +71,7 @@ name, or a position; a position of line 1, column 1 returns the files that inclu
 ```sh
 cargo build --release          # target/release/php-lsp-mcp
 codex mcp add php-lsp --env CLAUDE_PLUGIN_ROOT=<dir with .lsp.json> -- \
-  /path/to/bin/php-include-lsp lsp-mcp --workspace <repository>/webroot
+  /path/to/target/release/php-include-lsp lsp-mcp --workspace <repository>/webroot
 ```
 
 `lsp-mcp` fills in `INTELEPHENSE_BIN` / `PATH`, the licence file (`~/.config/intelephense/licence.txt`) and a separate index
@@ -109,7 +106,7 @@ repository (keep it out of git):
 Generate the file from the repository's own `define()` calls:
 
 ```
-bin/php-include-lsp-init --root-const ROOT_PATH [--root-const PRODUCT_ROOT_PATH] [--config-pattern REGEX] [repository]
+php-include-lsp init --root-const ROOT_PATH [--root-const PRODUCT_ROOT_PATH] [--config-pattern REGEX] [repository]
 ```
 
 It finds the config file that defines the root constant, maps `define('X_PATH', ROOT_PATH . 'relative/')` chains, puts differing
@@ -146,7 +143,7 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
   | no includers, or an include with an unknown target is part of the flow | dropped (as with `undefinedVariables: "local"`) |
   | inside a function | Intelephense's verdict (includes inside the function are inherited) |
 
-- Variable definitions are read by `bin/scope.py`: assignments, `foreach`, `global`/`static`, parameters, `list()`, `catch`, and
+- Variable definitions are read by `php-scope` (tree-sitter-php): assignments, `foreach`, `global`/`static`, parameters, `list()`, `catch`, and
   variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a diagnostic.
 - Limits, by design (the goal is to hide false positives, not to analyse control flow):
   - a definition is found by the first path that has one (it does not say which definition applies), and one path is enough:
@@ -176,7 +173,7 @@ built the answer is **provisional** and ends with a note that says how many file
 Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude mcp add`:
 
 ```json
-{"mcpServers": {"php-include": {"command": "/path/to/php-include-lsp/bin/php-include-lsp", "args": ["mcp"]}}}
+{"mcpServers": {"php-include": {"command": "/path/to/php-include-lsp/target/release/php-include-lsp", "args": ["mcp"]}}}
 ```
 
 ## Editor clients (Neovim)
