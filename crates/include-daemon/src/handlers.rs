@@ -11,13 +11,12 @@ use std::{
 };
 
 use include_index::{Flow, Node};
+use include_client::PROTOCOL;
 use include_resolver::{CONFIG_NAME, find_config};
 use serde_json::{Value, json};
 
 use crate::{refine, repo::Repo};
 
-/// Bumped when a request or a reply changes its shape: a client asks for this one and replaces a daemon that has another.
-pub const PROTOCOL: u32 = 1;
 const MAX_CHILD_ROOTS: usize = 10;
 
 pub struct Failure {

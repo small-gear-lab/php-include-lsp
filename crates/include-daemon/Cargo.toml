@@ -11,6 +11,7 @@ name = "php-include-daemon"
 path = "src/main.rs"
 
 [dependencies]
+include-client = { path = "../include-client" }
 include-index = { path = "../include-index" }
 include-resolver = { path = "../include-resolver" }
 libc = "0.2"

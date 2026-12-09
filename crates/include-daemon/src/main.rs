@@ -10,7 +10,6 @@ mod repo;
 use std::{
 	fs,
 	os::{fd::AsRawFd, unix::fs::PermissionsExt},
-	path::PathBuf,
 	sync::{Arc, atomic::Ordering},
 	time::Duration,
 };
@@ -23,14 +22,6 @@ use tokio::{
 
 fn env_seconds(name: &str, default: f64) -> Duration {
 	Duration::from_secs_f64(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
-}
-
-fn runtime_dir() -> PathBuf {
-	let base = std::env::var("XDG_RUNTIME_DIR").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| format!("/tmp/php-include-lsp-{}-run", unsafe { libc::getuid() }));
-	let dir = PathBuf::from(base).join("php-include-lsp");
-	let _ = fs::create_dir_all(&dir);
-	let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-	dir
 }
 
 async fn serve(daemon: Arc<Daemon>, stream: UnixStream) {
@@ -47,7 +38,7 @@ async fn serve(daemon: Arc<Daemon>, stream: UnixStream) {
 
 #[tokio::main]
 async fn main() {
-	let dir = runtime_dir();
+	let dir = include_client::runtime_dir();
 	let lock = fs::File::create(dir.join("daemon.lock")).expect("the lock file");
 	if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
 		return; // another daemon is already running

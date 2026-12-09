@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lsp-client", "crates/lsp-mcp", "crates/include-resolver", "crates/php-scope", "crates/include-index", "crates/include-daemon"]
+members = ["crates/lsp-client", "crates/lsp-mcp", "crates/include-resolver", "crates/php-scope", "crates/include-index", "crates/include-daemon", "crates/include-client"]
 
 [workspace.package]
 version = "0.1.0"

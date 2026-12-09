@@ -1,0 +1,12 @@
+[package]
+name = "include-client"
+description = "The client of the resident daemon: finds, starts and replaces it, and sends it requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "macros"] }
