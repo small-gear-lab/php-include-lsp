@@ -195,7 +195,7 @@ class Index:
             with open(path, encoding='utf-8', errors='replace') as f:
                 r = scope.parse(f.read())
         except Exception:
-            r = {'scopes': [], 'defs': {}, 'includes': []}
+            return {'scopes': [], 'defs': {}, 'includes': []}  # not cached: a failure may be transient
         with self.lock:
             self.parsed[path] = (mt, r)
         return r
@@ -356,3 +356,66 @@ class Index:
             n = len(self.includers_of(path))
             return ('missing', n) if n else ('drop', None)
         return 'keep', None
+
+    # ---- queries for explicit tools (MCP) ----
+    def resolve(self, path, line):
+        """The include statements on `line` (0-based) of path and what each points to:
+        [{col, scope, known, vague, targets: [(file, label)]}]"""
+        out = []
+        for inc in self.includes_of(path):
+            if inc.line == line:
+                targets, vague = self.targets_of(inc)
+                out.append({'col': inc.col, 'scope': inc.scope, 'known': inc.known, 'vague': vague, 'targets': targets})
+        return out
+
+    def origin(self, path, line, name):
+        """Where `name` comes from at `line` (0-based) of path:
+        ('own', (file, line)) defined earlier in the file itself / ('inherited', ...) through exact edges /
+        ('maybe', ...) only through a candidate or fuzzy edge / ('missing', n) none of the n includers defines it /
+        ('unknown', None) the flow cannot be followed / ('undefined', None) inside a function: no inheritance"""
+        sc = scope.scope_at(self.get_parse(path)['scopes'], line)
+        r = self.find_var(path, sc, line, name, set(), own=True)
+        if r:
+            kind = 'own' if r[0] == path else ('inherited' if r[2] == 2 else 'maybe')
+            return kind, (r[0], r[1])
+        if self.uncertain(path, sc, line, set()):
+            return 'unknown', None
+        if sc == 0:
+            n = len(self.includers_of(path))
+            return ('missing', n) if n else ('unknown', None)
+        return 'undefined', None
+
+    def tree(self, path, depth, breadth=30, budget=300):
+        """{'includes': node, 'included_by': node}; node = {file, label, line, children, more}. Cycles are cut."""
+        left = [budget]
+
+        def down(p, label, line, d, seen):
+            node = {'file': p, 'label': label, 'line': line, 'children': [], 'more': 0}
+            if d == 0 or p in seen:
+                return node
+            kids = []
+            for inc in self.includes_of(p):
+                for t, lb in self.targets_of(inc)[0][:MAX_TARGETS]:
+                    kids.append((t, lb, inc.line))
+            for t, lb, ln in kids[:breadth]:
+                if left[0] <= 0:
+                    break
+                left[0] -= 1
+                node['children'].append(down(t, lb, ln, d - 1, seen | {p}))
+            node['more'] = len(kids) - len(node['children'])
+            return node
+
+        def up(p, label, line, d, seen):
+            node = {'file': p, 'label': label, 'line': line, 'children': [], 'more': 0}
+            if d == 0 or p in seen:
+                return node
+            refs = self.includers_of(p)
+            for r in refs[:breadth]:
+                if left[0] <= 0:
+                    break
+                left[0] -= 1
+                node['children'].append(up(r.src, r.label, r.inc.line, d - 1, seen | {p}))
+            node['more'] = len(refs) - len(node['children'])
+            return node
+
+        return {'includes': down(path, None, None, depth, frozenset()), 'included_by': up(path, None, None, depth, frozenset())}

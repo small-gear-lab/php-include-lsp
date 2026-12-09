@@ -12,6 +12,9 @@ Methods
   wait {path|root, timeout}  block until the include edges of that repository are indexed -> {ready}
   includers {path}           -> {ready, includers: [{src, line, col, end, label}]}
   classify {path, line, name}-> {ready, kind, info}   (see Index.classify)
+  resolve_include {path, line}          -> the files each include statement on that (0-based) line points to
+  variable_origin {path, line, name}    -> where a variable comes from through the include flow (see Index.origin)
+  include_tree {path, depth}            -> includes and includers as trees
   track {path}               re-read one file now (an editor buffer was saved or changed)
   shutdown
 """
@@ -133,10 +136,17 @@ class Daemon:
         if method == 'includers':
             refs = ix.includers_of(path)
             return {'indexed': True, 'ready': True, 'root': ix.root,
-                    'includers': [{'src': r.src, 'line': r.inc.line, 'col': r.inc.col, 'end': r.inc.end, 'label': r.label} for r in refs]}
+                    'includers': [{'src': r.src, 'line': r.inc.line, 'col': r.inc.col, 'end': r.inc.end, 'label': r.label, 'scope': r.inc.scope} for r in refs]}
         if method == 'classify':
             kind, info = ix.classify(path, p['line'], p['name'])
             return {'indexed': True, 'ready': True, 'root': ix.root, 'kind': kind, 'info': info}
+        if method == 'resolve_include':
+            return {'indexed': True, 'ready': True, 'root': ix.root, 'includes': ix.resolve(path, p['line'])}
+        if method == 'variable_origin':
+            kind, info = ix.origin(path, p['line'], p['name'])
+            return {'indexed': True, 'ready': True, 'root': ix.root, 'kind': kind, 'info': info}
+        if method == 'include_tree':
+            return {'indexed': True, 'ready': True, 'root': ix.root, 'tree': ix.tree(path, int(p.get('depth', 2)))}
         raise ValueError(f'unknown method {method}')
 
 

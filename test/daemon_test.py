@@ -8,6 +8,17 @@ os.makedirs(os.environ['XDG_RUNTIME_DIR'])
 sys.path.insert(0, os.path.join(here, '..', 'bin'))
 import daemon_client as c, daemon
 
+# the parser is shared between the background parse and request threads: concurrent parses must agree
+import threading, index as incindex
+text = "<?php\nfunction f($a) { $b = $a; include 'x.php'; }\n$y = 1;\ninclude 'z.php';\n" * 20
+want = incindex.scope.parse(text); bad = []
+def hammer():
+    for _ in range(100):
+        if incindex.scope.parse(text) != want: bad.append(1)
+ts = [threading.Thread(target=hammer) for _ in range(4)]
+[t.start() for t in ts]; [t.join() for t in ts]
+assert not bad, 'concurrent parses disagree'
+
 repo = os.path.join(tmp, 'repo'); os.makedirs(repo)
 subprocess.run(['git', '-C', repo, 'init', '-q'], check=True)
 json.dump({'constants': {'ROOT': '.'}}, open(os.path.join(repo, '.intelephense-inject.json'), 'w'))

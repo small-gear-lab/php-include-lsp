@@ -21,8 +21,10 @@ Everything else is passed through to Intelephense untouched.
 
 ## Layout
 
-- `bin/php-include-lsp`: the LSP proxy (Python, stdio). Starts Intelephense, answers configuration requests, runs the second version
-- `bin/php-include-lsp-init`: generates the mapping file of a repository from its `define()` calls
+- `bin/php-include-lsp`: the single entry point, `php-include-lsp {lsp|mcp|daemon|init}` (without a subcommand: `lsp`)
+- `bin/lsp_proxy.py`: the LSP proxy (Python, stdio). Starts Intelephense, answers configuration requests, runs the second version
+- `bin/mcp_server.py`: the MCP server exposing the index as tools
+- `bin/php-include-lsp-init`: (`php-include-lsp init`) generates the mapping file of a repository from its `define()` calls
 - `bin/inject.py`: the mapping file and the include expression resolver
 - `bin/index.py`: the reverse include index and variable scope inheritance
 - `bin/daemon.py`, `bin/daemon_client.py`: the resident daemon that owns the indexes, and the client that starts it on demand
@@ -125,6 +127,22 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
   than 300 includers (a shared part).
 - Turn it off with `"scopeInheritance": {"enabled": false}` in `proxy.json`.
 
+## MCP server
+
+`php-include-lsp mcp` is a stdio MCP server (no SDK needed) that asks the resident daemon, so the index is shared with the LSP
+proxy. Run it from the repository (it starts indexing its working directory right away). Tools (lines are 1-based):
+
+- `who_includes(file)`: the includers with their label (`exact` / `candidate` / `fuzzy`), file and line
+- `resolve_include(file, line)`: the files the include statement(s) on that line point to
+- `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how certain that is
+- `include_tree(file, depth)`: includes and includers as trees
+
+Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude mcp add`:
+
+```json
+{"mcpServers": {"php-include": {"command": "/path/to/php-include-lsp/bin/php-include-lsp", "args": ["mcp"]}}}
+```
+
 ## The resident daemon
 
 The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end.
@@ -145,6 +163,7 @@ The index lives in a daemon, not in the LSP proxy, so that it is built once and 
 ```
 test/scope_test.py                       # lexer and inheritance, no dependencies
 test/daemon_test.py                      # daemon: background build, watcher, replacement, idle exit
+test/mcp_test.py                         # the MCP server over stdio
 test/diag.py <root> <file>...            # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)
 test/smoke.py <root> <file> <line> <col> <symbol>
 ```

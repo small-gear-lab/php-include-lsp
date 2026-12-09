@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""MCP server test: drive `php-include-lsp mcp` over stdio against a temporary repository."""
+import json, os, subprocess, sys, tempfile
+here = os.path.dirname(os.path.abspath(__file__))
+tmp = tempfile.mkdtemp()
+env = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(tmp, 'run'), PHP_INCLUDE_LSP_POLL='0.5')
+os.makedirs(env['XDG_RUNTIME_DIR'])
+repo = os.path.join(tmp, 'repo'); os.makedirs(repo)
+subprocess.run(['git', '-C', repo, 'init', '-q'], check=True)
+json.dump({'constants': {'ROOT': '.'}}, open(os.path.join(repo, '.intelephense-inject.json'), 'w'))
+def w(name, text):
+    with open(os.path.join(repo, name), 'w') as f: f.write(text)
+w('main.php', "<?php\n$x = 1;\ninclude ROOT . '/part.php';\n")
+w('part.php', "<?php\necho $x;\ninclude ROOT . '/leaf.php';\n")
+w('leaf.php', "<?php\necho $x, $nope;\n")
+
+p = subprocess.Popen([sys.executable, os.path.join(here, '..', 'bin', 'php-include-lsp'), 'mcp'], cwd=repo, env=env,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+n = [0]
+def rpc(method, params=None):
+    n[0] += 1
+    p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': n[0], 'method': method, 'params': params or {}}) + '\n'); p.stdin.flush()
+    r = json.loads(p.stdout.readline()); assert r['id'] == n[0], r
+    return r
+def tool(tool_name, **args):
+    r = rpc('tools/call', {"name": tool_name, "arguments": args})['result']
+    return r['isError'], r['content'][0]['text']
+
+assert rpc('initialize', {'protocolVersion': '2025-06-18'})['result']['serverInfo']['name'] == 'php-include-lsp'
+assert [t['name'] for t in rpc('tools/list')['result']['tools']] == ['who_includes', 'resolve_include', 'variable_origin', 'include_tree']
+err, t = tool('who_includes', file='part.php'); assert not err and 'exact     main.php:3' in t, t
+err, t = tool('resolve_include', file='main.php', line=3); assert not err and 'part.php' in t, t
+err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'certain' in t, t
+err, t = tool('variable_origin', file='leaf.php', line=2, name='nope'); assert 'not defined in any' in t, t
+err, t = tool('include_tree', file='part.php', depth=2); assert 'leaf.php:3' in t and 'main.php:3' in t, t
+err, t = tool('who_includes', file='/etc/hostname'); assert err and 'intelephense-inject' in t, t
+err, t = tool('variable_origin', file='leaf.php', line=0, name='x'); assert err and '1-based' in t, t
+p.stdin.close(); p.wait(timeout=10)
+subprocess.run([sys.executable, os.path.join(here, '..', 'bin', 'php-include-lsp'), 'help'], check=True, stdout=subprocess.DEVNULL)
+os.environ.update(env)
+sys.path.insert(0, os.path.join(here, '..', 'bin')); import daemon_client as c; c.call('shutdown')
+print('OK')

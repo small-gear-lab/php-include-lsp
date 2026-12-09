@@ -15,12 +15,14 @@ if os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 import tree_sitter_php
+import threading
 from tree_sitter import Language, Parser, Query, QueryCursor
 
 from scope import scope_at  # noqa: F401  (same helper for both backends)
 
 _LANG = Language(tree_sitter_php.language_php())
 _PARSER = Parser(_LANG)
+_LOCK = threading.Lock()
 _QUERY = Query(_LANG, r'''
 [(function_definition) (method_declaration) (anonymous_function) (arrow_function)] @func
 (assignment_expression left: (_) @assign)
@@ -64,8 +66,9 @@ def _all_vars(n):
 
 def parse(text):
     data = text.encode('utf-8', 'replace')
-    tree = _PARSER.parse(data)
-    caps = QueryCursor(_QUERY).captures(tree.root_node)
+    with _LOCK:  # the parser and the query are shared; the daemon parses in the background while requests parse too
+        tree = _PARSER.parse(data)
+        caps = QueryCursor(_QUERY).captures(tree.root_node)
     defs, includes, scopes = {}, [], []
 
     def define(node, sc):
