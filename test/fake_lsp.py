@@ -2,10 +2,12 @@
 """A language server that does just enough for the tests of `php-lsp-mcp`: usage `fake_lsp.py LOG [INDEX_SECONDS]` (the index of the workspace `alpha` takes that long).
 
 It writes one JSON line to LOG when it starts (its pid, root and index directory), answers `hover` with its root, and
-`workspace/symbol` and `textDocument/references` with `found.php` of its root, so that a test can tell which workspace answered."""
+`workspace/symbol` with `found.php` of its root, `textDocument/references` and `definition` with `found.php` of every workspace folder, so that a test can tell which workspace answered."""
 import json, os, sys, threading
 
-log = sys.argv[1] if len(sys.argv) > 1 else None
+args = [a for a in sys.argv[1:] if not a.startswith('-')]      # `--stdio` and the like are not ours
+log = args[0] if args else None
+folders = []
 root = None
 storage = None
 
@@ -46,9 +48,21 @@ def finish():
     say('Indexer: Indexing finished. 3 of 3 files indexed in 0.0 s.')
 
 
-def location():
+def place(base):
     zero = {'line': 0, 'character': 0}
-    return {'uri': root + '/found.php', 'range': {'start': zero, 'end': zero}}
+    return {'uri': base + '/found.php', 'range': {'start': zero, 'end': zero}}
+
+
+def location():
+    return place(root)
+
+
+def everywhere():
+    """One place in every workspace folder (and a stub outside them when FAKE_STUB is set), like a symbol that exists in several."""
+    places = [place(f) for f in folders]
+    if os.environ.get('FAKE_STUB'):
+        places.append({'uri': 'file:///opt/stubs/core.php', 'range': place('')['range']})
+    return places
 
 
 while True:
@@ -58,13 +72,14 @@ while True:
     method, ident = message.get('method'), message.get('id')
     if method == 'initialize':
         root = message['params']['rootUri']
+        folders = [f['uri'] for f in message['params'].get('workspaceFolders') or []] or [root]
         storage = message['params'].get('initializationOptions', {}).get('storagePath')
         if log:
             with open(log, 'a') as f:
                 f.write(json.dumps({'pid': os.getpid(), 'root': root, 'storage': storage}) + '\n')
         send({'jsonrpc': '2.0', 'id': ident, 'result': {'capabilities': {}}})
     elif method == 'initialized':
-        delay = float(sys.argv[2]) if len(sys.argv) > 2 and root.endswith('/alpha') else 0
+        delay = float(args[1]) if len(args) > 1 and root.endswith('/alpha') else 0
         if delay:
             # like Intelephense: two lines at the start, nothing while the queue is worked through, one line at the end
             indexed = False
@@ -77,8 +92,8 @@ while True:
             say('Indexing ended')
     elif method == 'workspace/symbol':
         send({'jsonrpc': '2.0', 'id': ident, 'result': [{'name': message['params']['query'], 'kind': 12, 'location': location()}] if indexed else []})
-    elif method == 'textDocument/references':
-        send({'jsonrpc': '2.0', 'id': ident, 'result': [location()] if indexed else []})
+    elif method in ('textDocument/references', 'textDocument/definition'):
+        send({'jsonrpc': '2.0', 'id': ident, 'result': everywhere() if indexed else []})
     elif method == 'textDocument/hover':
         send({'jsonrpc': '2.0', 'id': ident, 'result': {'contents': {'kind': 'plaintext', 'value': 'root=' + root}}})
     elif method == 'textDocument/documentSymbol':

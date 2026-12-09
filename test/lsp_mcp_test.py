@@ -18,7 +18,8 @@ open(os.path.join(beta, 'only_beta.php'), 'w').write('<?php\n')
 IDLE = 3
 p = subprocess.Popen([BIN, '--workspace', alpha, '--workspace', beta, '--lsp-command', sys.executable, '--storage-path', storage,
                       '--idle-secs', str(IDLE), '--', os.path.join(here, 'fake_lsp.py'), log, '4'],
-                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                     env=dict(os.environ, HOME=tmp))      # not the configuration file of whoever runs the test
 n = [0]
 
 

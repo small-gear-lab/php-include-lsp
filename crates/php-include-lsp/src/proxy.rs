@@ -12,6 +12,9 @@
 //! 3. Resolves constants in include expressions with a per-repository mapping file (go to definition on include statements),
 //!    asks the resident daemon for the reverse include index (findReferences at line 1, column 1 of a file) and sorts
 //!    "undefined variable" diagnostics by the include flow.
+//! 4. With several workspace folders, answers to references / definition / implementation requests are limited to the workspace
+//!    folder of the file asked about: Intelephense treats the folders as one workspace, so that a symbol that exists in two of
+//!    them (two products from one code base) would list the places of both.
 //!
 //! Everything else passes through unchanged. stdout is reserved for the LSP protocol; logs go to stderr.
 //! Config directory: `$CLAUDE_PLUGIN_ROOT` (set by Claude Code) or `~/.config/php-include-lsp`, with `.lsp.json` and `proxy.json`.
@@ -203,6 +206,10 @@ struct State {
 	diag_primary: HashMap<String, Vec<Value>>,
 	diag_secondary: HashMap<String, Vec<Value>>,
 	last_version: HashMap<String, Value>,
+	/// the workspace folders of the client, as paths
+	folders: Vec<String>,
+	/// request id (as JSON text) -> the workspace folder of the file the request is about; see `scope_locations`
+	scoped: HashMap<String, String>,
 }
 
 struct Shared {
@@ -366,8 +373,8 @@ fn await_ready(sh: &Sh, root: String) {
 	});
 }
 
-/// At `initialize`: have the daemon start indexing the workspace folders, before any file is opened.
-fn open_workspace(sh: &Sh, params: &Value) {
+/// The workspace folders of an `initialize` request, as paths (the root first, no folder twice).
+fn workspace_folders(params: &Value) -> Vec<String> {
 	let mut folders: Vec<String> = params["workspaceFolders"]
 		.as_array()
 		.into_iter()
@@ -382,6 +389,81 @@ fn open_workspace(sh: &Sh, params: &Value) {
 	);
 	let mut seen = HashSet::new();
 	folders.retain(|f| !f.is_empty() && seen.insert(f.clone()));
+	folders
+}
+
+/// `workspace/didChangeWorkspaceFolders`: the folders that were removed and added.
+fn apply_folder_change(folders: &mut Vec<String>, params: &Value) {
+	let paths = |key: &str| -> Vec<String> {
+		params["event"][key]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|f| path_of(f["uri"].as_str().unwrap_or("")))
+			.collect()
+	};
+	let removed = paths("removed");
+	folders.retain(|f| !removed.contains(f));
+	for added in paths("added") {
+		if !folders.contains(&added) {
+			folders.push(added);
+		}
+	}
+}
+
+/// The workspace folder that holds `path`: the deepest one, when folders lie inside each other.
+fn folder_of<'a>(folders: &'a [String], path: &str) -> Option<&'a str> {
+	folders
+		.iter()
+		.filter(|folder| Path::new(path).starts_with(folder))
+		.max_by_key(|folder| Path::new(folder).components().count())
+		.map(String::as_str)
+}
+
+/// The requests whose answer lists places in the code.
+const SCOPED_METHODS: [&str; 5] = [
+	"textDocument/references",
+	"textDocument/definition",
+	"textDocument/declaration",
+	"textDocument/implementation",
+	"textDocument/typeDefinition",
+];
+
+/// Drop from the answer to a request about a file of `folder` the places that lie in another workspace folder. A place that
+/// lies in no folder (a stub of Intelephense, say) stays.
+fn scope_locations(result: &mut Value, folder: &str, folders: &[String]) {
+	let Some(list) = result.as_array_mut() else {
+		return;
+	};
+	list.retain(|item| {
+		let uri = item["uri"].as_str().or_else(|| item["targetUri"].as_str());
+		let Some(path) = uri.and_then(path_of) else {
+			return true;
+		};
+		folder_of(folders, &path).is_none_or(|holder| holder == folder)
+	});
+}
+
+/// Remember the workspace folder of the file a request is about, to limit its answer (only with several folders).
+fn scope_request(sh: &Sh, message: &Value) {
+	let Some(path) = message["params"]["textDocument"]["uri"]
+		.as_str()
+		.and_then(path_of)
+	else {
+		return;
+	};
+	let mut st = sh.state.lock().unwrap();
+	if st.folders.len() >= 2
+		&& let Some(folder) = folder_of(&st.folders, &path).map(str::to_owned)
+	{
+		st.scoped.insert(message["id"].to_string(), folder);
+	}
+	drop(st);
+}
+
+/// At `initialize`: have the daemon start indexing the workspace folders, before any file is opened.
+fn open_workspace(sh: &Sh, params: &Value) {
+	let folders = workspace_folders(params);
 	let sh = Arc::clone(sh);
 	tokio::spawn(async move {
 		for folder in folders {
@@ -547,6 +629,7 @@ fn route(sh: &Sh, body: &[u8]) {
 		}
 	};
 	if method == "initialize" {
+		sh.state.lock().unwrap().folders = workspace_folders(&message["params"]);
 		sh.primary.send_bytes(body);
 		if sh.config.inherit {
 			open_workspace(sh, &message["params"]);
@@ -578,6 +661,9 @@ fn route(sh: &Sh, body: &[u8]) {
 	} else if method == "shutdown" {
 		both(body);
 	} else if !method.is_empty() && !has_id {
+		if method == "workspace/didChangeWorkspaceFolders" {
+			apply_folder_change(&mut sh.state.lock().unwrap().folders, &message["params"]);
+		}
 		if sh.config.inherit
 			&& matches!(
 				method.as_str(),
@@ -598,6 +684,9 @@ fn route(sh: &Sh, body: &[u8]) {
 			both(body);
 		}
 	} else {
+		if has_id && SCOPED_METHODS.contains(&method.as_str()) {
+			scope_request(sh, &message);
+		}
 		sh.primary.send_bytes(body); // requests, and replies to the server's requests, go to the primary only
 	}
 }
@@ -692,6 +781,24 @@ async fn forward_primary(sh: &Sh, primary_out: tokio::process::ChildStdout) {
 			drop(st);
 			continue;
 		}
+		if message.get("method").is_none()
+			&& let Some(id) = message.get("id")
+		{
+			let scoped = {
+				let mut st = sh.state.lock().unwrap();
+				st.scoped
+					.remove(&id.to_string())
+					.map(|folder| (folder, st.folders.clone()))
+			};
+			if let Some((folder, folders)) = scoped {
+				let mut message = message;
+				if let Some(result) = message.get_mut("result") {
+					scope_locations(result, &folder, &folders);
+				}
+				notify_client(sh, &message);
+				continue;
+			}
+		}
 		let _ = sh.to_client.send(Some(body));
 	}
 }
@@ -773,4 +880,91 @@ pub async fn run(args: Vec<String>) -> i32 {
 	// let the writer task flush what is left
 	tokio::time::sleep(Duration::from_millis(100)).await;
 	code
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn folders(paths: &[&str]) -> Vec<String> {
+		paths.iter().map(|p| (*p).to_owned()).collect()
+	}
+
+	#[test]
+	fn reads_the_folders_of_initialize() {
+		let params = json!({
+			"rootUri": "file:///work/chuko",
+			"workspaceFolders": [{"uri": "file:///work/shinchiku", "name": "s"}, {"uri": "file:///work/chuko", "name": "c"}]
+		});
+		// the folders first, the root last, nothing twice
+		assert_eq!(
+			workspace_folders(&params),
+			["/work/shinchiku", "/work/chuko"]
+		);
+		assert_eq!(
+			workspace_folders(&json!({"rootPath": "/old/root"})),
+			["/old/root"]
+		);
+		assert_eq!(workspace_folders(&json!({})), Vec::<String>::new());
+	}
+
+	#[test]
+	fn follows_the_changes_of_the_folders() {
+		let mut list = folders(&["/a", "/b"]);
+		apply_folder_change(
+			&mut list,
+			&json!({"event": {"removed": [{"uri": "file:///b"}], "added": [{"uri": "file:///c"}, {"uri": "file:///a"}]}}),
+		);
+		assert_eq!(list, ["/a", "/c"]);
+	}
+
+	#[test]
+	fn finds_the_folder_that_holds_a_file() {
+		let list = folders(&["/work/app", "/work/app/vendor/lib", "/work/other"]);
+		assert_eq!(folder_of(&list, "/work/app/src/a.php"), Some("/work/app"));
+		// the deepest folder
+		assert_eq!(
+			folder_of(&list, "/work/app/vendor/lib/x.php"),
+			Some("/work/app/vendor/lib")
+		);
+		// a folder is not a prefix of the text of a path
+		assert_eq!(folder_of(&list, "/work/application/a.php"), None);
+		assert_eq!(folder_of(&list, "/elsewhere/a.php"), None);
+	}
+
+	#[test]
+	fn drops_the_places_of_the_other_folders() {
+		let list = folders(&["/work/chuko", "/work/shinchiku"]);
+		let place = |path: &str| json!({"uri": format!("file://{path}"), "range": {}});
+		let link = |path: &str| json!({"targetUri": format!("file://{path}"), "targetRange": {}});
+		let mut result = json!([
+			place("/work/chuko/a.php"),
+			place("/work/shinchiku/a.php"),
+			link("/work/shinchiku/b.php"),
+			link("/work/chuko/b.php"),
+			place("/opt/intelephense/stubs/core.php"),
+			{"uri": "untitled:1"}
+		]);
+		scope_locations(&mut result, "/work/chuko", &list);
+		assert_eq!(
+			result,
+			json!([
+				place("/work/chuko/a.php"),
+				link("/work/chuko/b.php"),
+				place("/opt/intelephense/stubs/core.php"),
+				{"uri": "untitled:1"}
+			])
+		);
+		// the other way round
+		let mut result = json!([place("/work/chuko/a.php"), place("/work/shinchiku/a.php")]);
+		scope_locations(&mut result, "/work/shinchiku", &list);
+		assert_eq!(result, json!([place("/work/shinchiku/a.php")]));
+		// not a list (one place, or nothing): left as it is
+		let mut single = place("/work/shinchiku/a.php");
+		scope_locations(&mut single, "/work/chuko", &list);
+		assert_eq!(single, place("/work/shinchiku/a.php"));
+		let mut nothing = Value::Null;
+		scope_locations(&mut nothing, "/work/chuko", &list);
+		assert_eq!(nothing, Value::Null);
+	}
 }
