@@ -59,7 +59,8 @@ def location():
 
 def everywhere():
     """One place in every workspace folder (and a stub outside them when FAKE_STUB is set), like a symbol that exists in several."""
-    places = [place(f) for f in folders]
+    extra = [u for u in os.environ.get('FAKE_EXTRA_ROOTS', '').split(',') if u]       # roots that are not workspace folders
+    places = [place(f) for f in folders + extra]
     if os.environ.get('FAKE_STUB'):
         places.append({'uri': 'file:///opt/stubs/core.php', 'range': place('')['range']})
     return places

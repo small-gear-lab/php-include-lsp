@@ -207,6 +207,12 @@ appended to `.git/info/exclude`.
   | no includers, or an include with an unknown target is part of the flow | dropped (as with `undefinedVariables: "local"`) |
   | inside a function | Intelephense's verdict (includes inside the function are inherited) |
 
+- **Answers limited to one repository.** Intelephense treats everything it has seen as one workspace, so a function that exists in two
+  products of one code base (two repositories, each with a mapping file) would list the places of both. The answers to references,
+  definition, declaration, implementation and type definition are limited to the repository of the file that was asked about: the
+  nearest directory above it that holds a mapping file (else its workspace folder, when there are several of them). A place that
+  lies in no repository (a stub of Intelephense) stays. The repository is found from the mapping file, not from the workspace folders,
+  because a client such as Claude Code passes only the folder it was started in.
 - **Index updates**: opened, changed and saved files are reported to the daemon (`track`); a closed file is only forgotten by the proxy.
 - Everything else (requests, responses, notifications) passes through unchanged. stdout is reserved for the LSP protocol; logs go
   to stderr.

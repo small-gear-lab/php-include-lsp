@@ -12,9 +12,10 @@
 //! 3. Resolves constants in include expressions with a per-repository mapping file (go to definition on include statements),
 //!    asks the resident daemon for the reverse include index (findReferences at line 1, column 1 of a file) and sorts
 //!    "undefined variable" diagnostics by the include flow.
-//! 4. With several workspace folders, answers to references / definition / implementation requests are limited to the workspace
-//!    folder of the file asked about: Intelephense treats the folders as one workspace, so that a symbol that exists in two of
-//!    them (two products from one code base) would list the places of both.
+//! 4. Answers to references / definition / implementation requests are limited to the repository of the file asked about (the
+//!    nearest directory above it with a mapping file; else its workspace folder, when there are several). Intelephense treats
+//!    everything it has seen as one workspace, so that a symbol that exists in two products of one code base would list the
+//!    places of both.
 //!
 //! Everything else passes through unchanged. stdout is reserved for the LSP protocol; logs go to stderr.
 //! Config directory: `$CLAUDE_PLUGIN_ROOT` (set by Claude Code) or `~/.config/php-include-lsp`, with `.lsp.json` and `proxy.json`.
@@ -33,7 +34,7 @@ use std::{
 };
 
 use include_client::{Client, Reply};
-use include_resolver::{find_config, include_paths};
+use include_resolver::{CONFIG_NAME, find_config, include_paths};
 use lsp_client::{path_to_uri, read_frame, uri_to_path, write_frame};
 use serde_json::{Value, json};
 use tokio::{
@@ -208,7 +209,7 @@ struct State {
 	last_version: HashMap<String, Value>,
 	/// the workspace folders of the client, as paths
 	folders: Vec<String>,
-	/// request id (as JSON text) -> the workspace folder of the file the request is about; see `scope_locations`
+	/// request id (as JSON text) -> the repository (or workspace folder) of the file the request is about; see `scope_locations`
 	scoped: HashMap<String, String>,
 }
 
@@ -429,22 +430,62 @@ const SCOPED_METHODS: [&str; 5] = [
 	"textDocument/typeDefinition",
 ];
 
-/// Drop from the answer to a request about a file of `folder` the places that lie in another workspace folder. A place that
-/// lies in no folder (a stub of Intelephense, say) stays.
-fn scope_locations(result: &mut Value, folder: &str, folders: &[String]) {
+/// The repository that the directory `dir` belongs to: `dir` itself or the nearest directory above it that holds a mapping file.
+/// `cache` remembers the answers, since the places of one answer lie in few directories.
+fn repository_root(dir: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+	if let Some(known) = cache.get(dir) {
+		return known.clone();
+	}
+	let found = if dir.join(CONFIG_NAME).is_file() {
+		Some(dir.to_path_buf())
+	} else {
+		dir
+			.parent()
+			.and_then(|parent| repository_root(parent, cache))
+	};
+	cache.insert(dir.to_path_buf(), found.clone());
+	found
+}
+
+/// What the answers about a file are limited to: its repository, else its workspace folder when there are several. Two products
+/// of one code base are two repositories, whatever the client calls its workspace folders (Claude Code passes only the folder
+/// it was started in).
+fn scope_of(
+	path: &str,
+	folders: &[String],
+	cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<String> {
+	let repository = Path::new(path)
+		.parent()
+		.and_then(|dir| repository_root(dir, cache));
+	repository
+		.map(|root| root.to_string_lossy().into_owned())
+		.or_else(|| {
+			if folders.len() >= 2 {
+				folder_of(folders, path).map(str::to_owned)
+			} else {
+				None
+			}
+		})
+}
+
+/// Drop from the answer to a request about a file of `scope` the places that lie in another repository (or workspace folder). A
+/// place that lies in none (a stub of Intelephense, say) stays.
+fn scope_locations(result: &mut Value, scope: &str, folders: &[String]) {
 	let Some(list) = result.as_array_mut() else {
 		return;
 	};
+	let mut cache = HashMap::new();
 	list.retain(|item| {
 		let uri = item["uri"].as_str().or_else(|| item["targetUri"].as_str());
 		let Some(path) = uri.and_then(path_of) else {
 			return true;
 		};
-		folder_of(folders, &path).is_none_or(|holder| holder == folder)
+		scope_of(&path, folders, &mut cache).is_none_or(|holder| holder == scope)
 	});
 }
 
-/// Remember the workspace folder of the file a request is about, to limit its answer (only with several folders).
+/// Remember what the answer to a request is to be limited to: the repository of the file it is about.
 fn scope_request(sh: &Sh, message: &Value) {
 	let Some(path) = message["params"]["textDocument"]["uri"]
 		.as_str()
@@ -452,13 +493,14 @@ fn scope_request(sh: &Sh, message: &Value) {
 	else {
 		return;
 	};
-	let mut st = sh.state.lock().unwrap();
-	if st.folders.len() >= 2
-		&& let Some(folder) = folder_of(&st.folders, &path).map(str::to_owned)
-	{
-		st.scoped.insert(message["id"].to_string(), folder);
+	let folders = sh.state.lock().unwrap().folders.clone();
+	if let Some(scope) = scope_of(&path, &folders, &mut HashMap::new()) {
+		sh.state
+			.lock()
+			.unwrap()
+			.scoped
+			.insert(message["id"].to_string(), scope);
 	}
-	drop(st);
 }
 
 /// At `initialize`: have the daemon start indexing the workspace folders, before any file is opened.
@@ -788,12 +830,12 @@ async fn forward_primary(sh: &Sh, primary_out: tokio::process::ChildStdout) {
 				let mut st = sh.state.lock().unwrap();
 				st.scoped
 					.remove(&id.to_string())
-					.map(|folder| (folder, st.folders.clone()))
+					.map(|scope| (scope, st.folders.clone()))
 			};
-			if let Some((folder, folders)) = scoped {
+			if let Some((scope, folders)) = scoped {
 				let mut message = message;
 				if let Some(result) = message.get_mut("result") {
-					scope_locations(result, &folder, &folders);
+					scope_locations(result, &scope, &folders);
 				}
 				notify_client(sh, &message);
 				continue;
@@ -930,6 +972,57 @@ mod tests {
 		// a folder is not a prefix of the text of a path
 		assert_eq!(folder_of(&list, "/work/application/a.php"), None);
 		assert_eq!(folder_of(&list, "/elsewhere/a.php"), None);
+	}
+
+	#[test]
+	fn tells_the_repositories_apart_by_their_mapping_files() {
+		let base = std::env::temp_dir().join(format!("php-include-proxy-scope-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&base);
+		let (a, b, stubs) = (base.join("a"), base.join("b"), base.join("stubs"));
+		for dir in [&a, &b] {
+			std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+			std::fs::write(dir.join(CONFIG_NAME), "{}").unwrap();
+		}
+		std::fs::create_dir_all(&stubs).unwrap();
+		let place = |path: &Path| json!({"uri": format!("file://{}", path.display()), "range": {}});
+		let answer = || {
+			json!([
+				place(&a.join("src/deep/x.php")),
+				place(&b.join("src/y.php")),
+				place(&stubs.join("core.php"))
+			])
+		};
+		// one workspace folder only, as Claude Code passes it: the mapping files tell the repositories apart all the same
+		let one = folders(&[a.to_str().unwrap()]);
+		let mut result = answer();
+		scope_locations(&mut result, a.to_str().unwrap(), &one);
+		assert_eq!(
+			result,
+			json!([
+				place(&a.join("src/deep/x.php")),
+				place(&stubs.join("core.php"))
+			])
+		);
+		let mut result = answer();
+		scope_locations(&mut result, b.to_str().unwrap(), &one);
+		assert_eq!(
+			result,
+			json!([place(&b.join("src/y.php")), place(&stubs.join("core.php"))])
+		);
+		// what a file is limited to: the repository, else the workspace folder when there are several, else nothing
+		let mut cache = HashMap::new();
+		let file = |dir: &Path, name: &str| dir.join(name).to_string_lossy().into_owned();
+		assert_eq!(
+			scope_of(&file(&a, "src/deep/x.php"), &one, &mut cache),
+			Some(a.to_string_lossy().into_owned())
+		);
+		assert_eq!(scope_of(&file(&stubs, "core.php"), &one, &mut cache), None);
+		let two = folders(&[stubs.to_str().unwrap(), "/elsewhere"]);
+		assert_eq!(
+			scope_of(&file(&stubs, "core.php"), &two, &mut cache),
+			Some(stubs.to_string_lossy().into_owned())
+		);
+		let _ = std::fs::remove_dir_all(&base);
 	}
 
 	#[test]

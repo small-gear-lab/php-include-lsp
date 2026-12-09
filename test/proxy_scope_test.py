@@ -92,4 +92,26 @@ call('shutdown', None)
 notify('exit', None)
 p.stdin.close()
 p.wait(timeout=10)
+
+# the repositories are told apart by their mapping files, whatever the workspace folders are: Claude Code passes only the folder it
+# was started in, and the other repository is only seen because a file of it is opened
+gamma, delta = os.path.join(tmp, 'gamma'), os.path.join(tmp, 'delta')
+for root in (gamma, delta):
+    os.makedirs(os.path.join(root, 'src'))
+    open(os.path.join(root, 'src', 'x.php'), 'w').write('<?php\n')
+    json.dump({'constants': {}}, open(os.path.join(root, '.intelephense-inject.json'), 'w'))
+env['FAKE_EXTRA_ROOTS'] = uri(delta)
+p = subprocess.Popen([BIN, '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+n[0] = 0
+call('initialize', {'processId': None, 'rootUri': uri(gamma), 'capabilities': {},
+                    'workspaceFolders': [{'uri': uri(gamma), 'name': 'gamma'}]})
+notify('initialized', {})
+GAMMA, DELTA = uri(gamma) + '/found.php', uri(delta) + '/found.php'
+assert places('textDocument/references', os.path.join(gamma, 'src', 'x.php')) == sorted([GAMMA, STUB])
+assert places('textDocument/references', os.path.join(delta, 'src', 'x.php')) == sorted([DELTA, STUB])
+assert places('textDocument/definition', os.path.join(delta, 'src', 'x.php')) == sorted([DELTA, STUB])
+call('shutdown', None)
+notify('exit', None)
+p.stdin.close()
+p.wait(timeout=10)
 print('OK')
