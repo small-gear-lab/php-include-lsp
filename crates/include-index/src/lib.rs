@@ -1,0 +1,611 @@
+//! A reverse include index and variable scope inheritance across include boundaries.
+//!
+//! A port of `bin/index.py`; see that file for the model. One `Index` per repository (the directory that holds
+//! `.intelephense-inject.json`).
+//!
+//! * `out`: file -> its include edges (read with regexes; fast)
+//! * `inc`: exact target file -> the set of files that include it
+//! * `fz`:  including file -> its fuzzy edges (includes with variables, kept as glob patterns and matched lazily)
+//!
+//! Variable definitions and scopes are read with `php-scope` only for the files that need them (cached by mtime).
+//! Lines and columns are 0-based; paths are absolute strings, as in the Python code.
+
+use std::{
+	collections::{BTreeSet, HashMap, HashSet},
+	fs,
+	os::unix::fs::MetadataExt,
+	process::Command,
+	sync::{Arc, LazyLock, Mutex},
+};
+
+use include_resolver::{Label, Mapping, constants_for, find_config, glob_files, scan_line, wrappers_of};
+use indexmap::IndexMap;
+use php_scope::Parsed;
+use regex::{Regex, bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder}};
+use serde_json::Value;
+
+pub const PATTERNS: [&str; 4] = ["*.php", "*.tpl", "*.inc", "*.phtml"];
+/// When one include has more candidates than this, only the first ones are examined.
+pub const MAX_TARGETS: usize = 5;
+/// A pattern that matches more files than this is too vague to follow.
+pub const MAX_MATCHES: usize = 30;
+/// A file with more includers than this (a shared part) has an "unknown" inheritance flow.
+pub const MAX_INCLUDERS: usize = 300;
+
+static QUICK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:include|require)(?:_once)?\b").unwrap());
+
+fn strength(label: Label) -> u8 {
+	match label {
+		Label::Exact => 2,
+		Label::Candidate => 1,
+		Label::Fuzzy => 0,
+	}
+}
+
+/// An include statement as found by the regex scan (in any place of the file, comments included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+	pub line: usize,
+	pub col: usize,
+	pub end: usize,
+	pub exact: Vec<(String, Label)>,
+	pub patterns: Vec<(String, Label)>,
+}
+
+/// An include statement in PHP code (confirmed by the syntax tree), with its variable scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inc {
+	pub line: usize,
+	pub col: usize,
+	pub end: usize,
+	pub scope: u32,
+	pub exact: Vec<(String, Label)>,
+	pub patterns: Vec<(String, Label)>,
+}
+
+impl Inc {
+	/// False when nothing is known about the target (unmapped constant, only variables, a file that does not exist).
+	pub fn known(&self) -> bool {
+		!self.exact.is_empty() || !self.patterns.is_empty()
+	}
+}
+
+/// An includer of a file: the including file, its include statement, and the edge label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ref {
+	pub src: String,
+	pub inc: Inc,
+	pub label: Label,
+}
+
+struct Fuzzy {
+	prefix: String,
+	suffix: String,
+	regex: BytesRegex,
+	label: Label,
+	line: usize,
+	col: usize,
+}
+
+/// A glob pattern in which `*` does not cross a slash, as a compiled byte regex (anchored at both ends). Unicode is off:
+/// paths are compared as bytes, which is the same result and much faster than a Unicode-aware `[^/]*`.
+fn glob_regex(pattern: &str) -> BytesRegex {
+	let literal = |part: &str| part.bytes().map(|b| format!("\\x{b:02X}")).collect::<String>();
+	let body = pattern.split('*').map(literal).collect::<Vec<_>>().join("[^/]*");
+	BytesRegexBuilder::new(&format!("^{body}$")).unicode(false).dot_matches_new_line(true).build().expect("an escaped pattern is a valid regex")
+}
+
+fn mtime_ns(path: &str) -> Option<i128> {
+	let meta = fs::metadata(path).ok()?;
+	Some(i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()))
+}
+
+fn read_lossy(path: &str) -> Option<String> {
+	fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[derive(Default)]
+struct Caches {
+	parsed: HashMap<String, (i128, Arc<Parsed>)>,
+	incs: HashMap<String, (i128, Arc<Vec<Inc>>)>,
+	globs: HashMap<String, Vec<String>>,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+enum Seen {
+	Included(String),
+	Target(String),
+	Use(String, usize),
+}
+
+pub struct Index {
+	pub root: String,
+	cfg: Value,
+	wrappers: Vec<include_resolver::Wrapper>,
+	out: IndexMap<String, Vec<Edge>>,
+	inc: HashMap<String, BTreeSet<String>>,
+	fz: IndexMap<String, Vec<Fuzzy>>,
+	mtimes: HashMap<String, i128>,
+	caches: Mutex<Caches>,
+}
+
+/// What `classify` / `origin` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flow {
+	/// defined earlier in the file itself (origin only)
+	Own(String, usize),
+	/// defined in another file, reached through exact edges only
+	Inherited(String, usize),
+	/// defined in another file, but only through a candidate or fuzzy edge
+	Maybe(String, usize),
+	/// the includers are known, but none of them defines it
+	Missing(usize),
+	/// the flow is unknown; stay silent (classify) / cannot be followed (origin: `Unknown`)
+	Drop,
+	Unknown,
+	/// inside a function: Intelephense's verdict stays (classify: `Keep`; origin: `Undefined`)
+	Keep,
+	Undefined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+	pub col: usize,
+	pub scope: u32,
+	pub known: bool,
+	pub vague: bool,
+	pub targets: Vec<(String, Label)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+	pub file: String,
+	pub label: Option<Label>,
+	pub line: Option<usize>,
+	pub children: Vec<Node>,
+	pub more: usize,
+}
+
+type Found = Option<(String, usize, u8)>;
+
+impl Index {
+	pub fn new(root: &str) -> Self {
+		let cfg = find_config(&format!("{root}/x")).map(|(_, cfg)| cfg).unwrap_or(Value::Object(Default::default()));
+		let wrappers = wrappers_of(&cfg);
+		Self { root: root.to_owned(), cfg, wrappers, out: IndexMap::new(), inc: HashMap::new(), fz: IndexMap::new(), mtimes: HashMap::new(), caches: Mutex::default() }
+	}
+
+	// ---- build and update ----
+
+	pub fn list_files(&self) -> Vec<String> {
+		let mut command = Command::new("git");
+		command.args(["-C", &self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"]).args(PATTERNS);
+		if let Ok(output) = command.output() {
+			if output.status.success() {
+				return String::from_utf8_lossy(&output.stdout).split('\0').filter(|f| !f.is_empty()).map(|f| format!("{}/{f}", self.root)).collect();
+			}
+		}
+		let mut out = Vec::new();
+		let mut stack = vec![self.root.clone()];
+		while let Some(dir) = stack.pop() {
+			if dir.contains("/.git") {
+				continue;
+			}
+			let Ok(entries) = fs::read_dir(&dir) else { continue };
+			for entry in entries.flatten() {
+				let path = entry.path().to_string_lossy().into_owned();
+				if entry.file_type().is_ok_and(|t| t.is_dir()) {
+					stack.push(path);
+				} else if [".php", ".tpl", ".inc", ".phtml"].iter().any(|ext| path.ends_with(ext)) {
+					out.push(path);
+				}
+			}
+		}
+		out
+	}
+
+	pub fn build(&mut self) {
+		for path in self.list_files() {
+			self.update(&path);
+		}
+	}
+
+	/// Watcher step: re-read the files whose mtime changed or that are gone; with `relist`, also pick up new files.
+	/// Returns the number of files touched.
+	pub fn poll(&mut self, relist: bool) -> usize {
+		let mut touched = 0;
+		let known: Vec<(String, i128)> = self.mtimes.iter().map(|(p, m)| (p.clone(), *m)).collect();
+		for (path, mtime) in known {
+			if mtime_ns(&path) != Some(mtime) {
+				self.update(&path);
+				touched += 1;
+			}
+		}
+		if relist {
+			for path in self.list_files() {
+				if !self.mtimes.contains_key(&path) {
+					self.update(&path);
+					touched += 1;
+				}
+			}
+		}
+		touched
+	}
+
+	fn scan(&self, path: &str) -> Option<Vec<Edge>> {
+		let text = read_lossy(path)?;
+		if !QUICK.is_match(&text) {
+			return Some(Vec::new());
+		}
+		let mapping = Mapping { root: Some(self.root.clone()), constants: constants_for(&self.root, &self.cfg, path), wrappers: self.wrappers.clone() };
+		let mut out = Vec::new();
+		let mut done: HashSet<usize> = HashSet::new();
+		for m in QUICK.find_iter(&text) {
+			let a = text[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+			if !done.insert(a) {
+				continue;
+			}
+			let b = text[m.end()..].find('\n').map(|i| i + m.end());
+			let line = text[a..b.unwrap_or(text.len())].trim_end_matches('\r');
+			let ln = text[..a].matches('\n').count();
+			for s in scan_line(path, line, &mapping) {
+				out.push(Edge { line: ln, col: s.start, end: s.end, exact: s.exact, patterns: s.patterns });
+			}
+		}
+		Some(out)
+	}
+
+	/// Re-read `path` and replace its entries in the index (remove them if the file is gone).
+	pub fn update(&mut self, path: &str) {
+		let mtime = mtime_ns(path);
+		let outs = self.scan(path);
+		match (mtime, &outs) {
+			(Some(mt), Some(_)) => {
+				self.mtimes.insert(path.to_owned(), mt);
+			}
+			_ => {
+				self.mtimes.remove(path);
+			}
+		}
+		for edge in self.out.get(path).into_iter().flatten() {
+			for (target, _) in &edge.exact {
+				if let Some(set) = self.inc.get_mut(target) {
+					set.remove(path);
+				}
+			}
+		}
+		self.fz.shift_remove(path);
+		let caches = self.caches.get_mut().unwrap();
+		caches.parsed.remove(path);
+		caches.incs.remove(path);
+		caches.globs.clear();
+		let Some(outs) = outs else {
+			self.out.shift_remove(path);
+			return;
+		};
+		for edge in &outs {
+			for (target, _) in &edge.exact {
+				self.inc.entry(target.clone()).or_default().insert(path.to_owned());
+			}
+			for (pattern, label) in &edge.patterns {
+				let prefix = pattern.split('*').next().unwrap_or("").to_owned();
+				let suffix = pattern.rsplit('*').next().unwrap_or("").to_owned();
+				self.fz.entry(path.to_owned()).or_default().push(Fuzzy { prefix, suffix, regex: glob_regex(pattern), label: *label, line: edge.line, col: edge.col });
+			}
+		}
+		self.out.insert(path.to_owned(), outs);
+	}
+
+	/// Reflect added, removed and modified files across the whole repository.
+	pub fn sync(&mut self) {
+		let files: HashSet<String> = self.list_files().into_iter().collect();
+		let gone: Vec<String> = self.out.keys().filter(|p| !files.contains(*p)).cloned().collect();
+		for path in gone {
+			self.update(&path);
+		}
+		for path in files {
+			if !self.out.contains_key(&path) {
+				self.update(&path);
+			}
+		}
+	}
+
+	// ---- lookups ----
+
+	pub fn get_parse(&self, path: &str) -> Arc<Parsed> {
+		let Some(mtime) = mtime_ns(path) else { return Arc::default() };
+		if let Some((mt, parsed)) = self.caches.lock().unwrap().parsed.get(path) {
+			if *mt == mtime {
+				return Arc::clone(parsed);
+			}
+		}
+		let Some(text) = read_lossy(path) else { return Arc::default() };
+		let parsed = Arc::new(php_scope::parse(text.as_bytes()));
+		self.caches.lock().unwrap().parsed.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
+		parsed
+	}
+
+	/// The include statements of `path` (only those in PHP code; the word in comments or HTML is ignored).
+	pub fn includes_of(&self, path: &str) -> Arc<Vec<Inc>> {
+		let Some(outs) = self.out.get(path) else { return Arc::default() };
+		if outs.is_empty() {
+			return Arc::default();
+		}
+		let Some(mtime) = mtime_ns(path) else { return Arc::default() };
+		if let Some((mt, incs)) = self.caches.lock().unwrap().incs.get(path) {
+			if *mt == mtime {
+				return Arc::clone(incs);
+			}
+		}
+		let positions: HashMap<(usize, usize), u32> = self.get_parse(path).includes.iter().map(|&(l, c, s)| ((l, c), s)).collect();
+		let result: Arc<Vec<Inc>> = Arc::new(outs
+			.iter()
+			.filter_map(|e| positions.get(&(e.line, e.col)).map(|&scope| Inc { line: e.line, col: e.col, end: e.end, scope, exact: e.exact.clone(), patterns: e.patterns.clone() }))
+			
+			.collect());
+		self.caches.lock().unwrap().incs.insert(path.to_owned(), (mtime, Arc::clone(&result)));
+		result
+	}
+
+	/// Every file that includes `path`: exact / candidate edges from the hash index, then fuzzy edges matched lazily against
+	/// their patterns. Ordered by label strength, file name and line.
+	pub fn includers_of(&self, path: &str) -> Vec<Ref> {
+		let mut refs: IndexMap<(String, usize, usize), Ref> = IndexMap::new();
+		if let Some(sources) = self.inc.get(path) {
+			for src in sources {
+				for inc in self.includes_of(src).iter() {
+					for (target, label) in &inc.exact {
+						if target == path {
+							refs.insert((src.clone(), inc.line, inc.col), Ref { src: src.clone(), inc: inc.clone(), label: *label });
+						}
+					}
+				}
+			}
+		}
+		for (src, items) in &self.fz {
+			let hits: Vec<(usize, usize, Label)> = items.iter().filter(|f| path.starts_with(&f.prefix) && path.ends_with(&f.suffix) && f.regex.is_match(path.as_bytes())).map(|f| (f.line, f.col, f.label)).collect();
+			if hits.is_empty() {
+				continue;
+			}
+			let by_pos: HashMap<(usize, usize), Inc> = self.includes_of(src).iter().map(|i| ((i.line, i.col), i.clone())).collect();
+			for (line, col, label) in hits {
+				if let Some(inc) = by_pos.get(&(line, col)) {
+					refs.entry((src.clone(), line, col)).or_insert_with(|| Ref { src: src.clone(), inc: inc.clone(), label });
+				}
+			}
+		}
+		let mut list: Vec<Ref> = refs.into_values().collect();
+		list.sort_by(|a, b| (std::cmp::Reverse(strength(a.label)), &a.src, a.inc.line).cmp(&(std::cmp::Reverse(strength(b.label)), &b.src, b.inc.line)));
+		list
+	}
+
+	/// The files an include may pull in (patterns are expanded lazily here), and whether a pattern matches more than
+	/// `MAX_MATCHES` files (vague).
+	pub fn targets_of(&self, inc: &Inc) -> (Vec<(String, Label)>, bool) {
+		let mut out = inc.exact.clone();
+		let mut vague = false;
+		for (pattern, label) in &inc.patterns {
+			let cached = self.caches.lock().unwrap().globs.get(pattern).cloned();
+			let hits = match cached {
+				Some(hits) => hits,
+				None => {
+					let hits = glob_files(pattern);
+					self.caches.lock().unwrap().globs.insert(pattern.clone(), hits.clone());
+					hits
+				}
+			};
+			if hits.len() > MAX_MATCHES {
+				vague = true;
+				continue;
+			}
+			for hit in hits {
+				let item = (hit, *label);
+				if !out.contains(&item) {
+					out.push(item);
+				}
+			}
+		}
+		(out, vague)
+	}
+
+	// ---- variable scope inheritance ----
+
+	/// Whether including `path` defines `name` in its global scope (includes inside it count too).
+	fn included_defines(&self, path: &str, name: &str, seen: &mut HashSet<Seen>) -> Found {
+		if !seen.insert(Seen::Included(path.to_owned())) {
+			return None;
+		}
+		if let Some(&line) = self.get_parse(path).defs.get(&(0, name.to_owned())) {
+			return Some((path.to_owned(), line, 2));
+		}
+		for inc in self.includes_of(path).iter() {
+			if inc.scope == 0 {
+				for (target, label) in self.targets_of(inc).0.into_iter().take(MAX_TARGETS) {
+					if let Some((file, line, st)) = self.included_defines(&target, name, seen) {
+						return Some((file, line, st.min(strength(label))));
+					}
+				}
+			}
+		}
+		None
+	}
+
+	/// Whether `name` is already defined at `line` of scope `scope` of `path` -> (defining file, line, strength).
+	/// With `own` false, definitions in `path` itself are skipped (Intelephense already looked at them).
+	fn find_var(&self, path: &str, scope: u32, line: usize, name: &str, seen: &mut HashSet<Seen>, own: bool) -> Found {
+		if own {
+			if let Some(&l) = self.get_parse(path).defs.get(&(scope, name.to_owned())) {
+				if l <= line {
+					return Some((path.to_owned(), l, 2));
+				}
+			}
+		}
+		for inc in self.includes_of(path).iter() {
+			if inc.scope == scope && inc.line <= line {
+				for (target, label) in self.targets_of(inc).0.into_iter().take(MAX_TARGETS) {
+					if let Some((file, l, st)) = self.included_defines(&target, name, seen) {
+						return Some((file, l, st.min(strength(label))));
+					}
+				}
+			}
+		}
+		if scope == 0 {
+			for r in self.includers_of(path).into_iter().take(MAX_INCLUDERS) {
+				if !seen.insert(Seen::Use(r.src.clone(), r.inc.line)) {
+					continue;
+				}
+				if let Some((file, l, st)) = self.find_var(&r.src, r.inc.scope, r.inc.line, name, seen, true) {
+					return Some((file, l, st.min(strength(r.label))));
+				}
+			}
+		}
+		None
+	}
+
+	fn target_uncertain(&self, path: &str, seen: &mut HashSet<Seen>) -> bool {
+		if !seen.insert(Seen::Target(path.to_owned())) {
+			return false;
+		}
+		self.includes_of(path).iter().any(|inc| inc.scope == 0 && self.include_uncertain(inc, seen))
+	}
+
+	fn include_uncertain(&self, inc: &Inc, seen: &mut HashSet<Seen>) -> bool {
+		if !inc.known() {
+			return true;
+		}
+		let (targets, vague) = self.targets_of(inc);
+		if vague || targets.is_empty() {
+			return true; // a vague pattern, or a pattern / path that matches no existing file
+		}
+		targets.iter().take(MAX_TARGETS).any(|(t, _)| self.target_uncertain(t, seen))
+	}
+
+	/// Whether the flow up to `line` of scope `scope` of `path` contains an include whose target is unknown.
+	fn uncertain(&self, path: &str, scope: u32, line: usize, seen: &mut HashSet<Seen>) -> bool {
+		for inc in self.includes_of(path).iter() {
+			if inc.scope == scope && inc.line <= line && self.include_uncertain(inc, seen) {
+				return true;
+			}
+		}
+		if scope == 0 {
+			let refs = self.includers_of(path);
+			if refs.len() > MAX_INCLUDERS {
+				return true;
+			}
+			for r in refs {
+				if !seen.insert(Seen::Use(r.src.clone(), r.inc.line)) {
+					continue;
+				}
+				if self.uncertain(&r.src, r.inc.scope, r.inc.line, seen) {
+					return true;
+				}
+			}
+		}
+		false
+	}
+
+	/// When Intelephense says "$name is undefined" at `line` (0-based) of `path`, what the include flow says.
+	pub fn classify(&self, path: &str, line: usize, name: &str) -> Flow {
+		let scope = php_scope::scope_at(&self.get_parse(path).scopes, line);
+		if let Some((file, l, st)) = self.find_var(path, scope, line, name, &mut HashSet::new(), false) {
+			return if st == 2 { Flow::Inherited(file, l) } else { Flow::Maybe(file, l) };
+		}
+		if self.uncertain(path, scope, line, &mut HashSet::new()) {
+			return Flow::Drop;
+		}
+		if scope == 0 {
+			let n = self.includers_of(path).len();
+			return if n > 0 { Flow::Missing(n) } else { Flow::Drop };
+		}
+		Flow::Keep
+	}
+
+	// ---- queries for explicit tools (MCP) ----
+
+	/// The include statements on `line` (0-based) of `path` and what each points to.
+	pub fn resolve(&self, path: &str, line: usize) -> Vec<Resolved> {
+		self.includes_of(path)
+			.iter()
+			.filter(|inc| inc.line == line)
+			.map(|inc| {
+				let (targets, vague) = self.targets_of(inc);
+				Resolved { col: inc.col, scope: inc.scope, known: inc.known(), vague, targets }
+			})
+			.collect()
+	}
+
+	/// Where `name` comes from at `line` (0-based) of `path`.
+	pub fn origin(&self, path: &str, line: usize, name: &str) -> Flow {
+		let scope = php_scope::scope_at(&self.get_parse(path).scopes, line);
+		if let Some((file, l, st)) = self.find_var(path, scope, line, name, &mut HashSet::new(), true) {
+			return if file == path {
+				Flow::Own(file, l)
+			} else if st == 2 {
+				Flow::Inherited(file, l)
+			} else {
+				Flow::Maybe(file, l)
+			};
+		}
+		if self.uncertain(path, scope, line, &mut HashSet::new()) {
+			return Flow::Unknown;
+		}
+		if scope == 0 {
+			let n = self.includers_of(path).len();
+			return if n > 0 { Flow::Missing(n) } else { Flow::Unknown };
+		}
+		Flow::Undefined
+	}
+
+	/// `(includes, included_by)`: node trees of the files `path` includes and of the files that include it. Cycles are cut.
+	pub fn tree(&self, path: &str, depth: usize, breadth: usize, budget: usize) -> (Node, Node) {
+		let mut left = budget; // one budget for both directions, as in the Python code
+		let down = self.down(path, None, None, depth, &HashSet::new(), breadth, &mut left);
+		let up = self.up(path, None, None, depth, &HashSet::new(), breadth, &mut left);
+		(down, up)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn down(&self, path: &str, label: Option<Label>, line: Option<usize>, depth: usize, seen: &HashSet<String>, breadth: usize, left: &mut usize) -> Node {
+		let mut node = Node { file: path.to_owned(), label, line, children: Vec::new(), more: 0 };
+		if depth == 0 || seen.contains(path) {
+			return node;
+		}
+		let mut kids: Vec<(String, Label, usize)> = Vec::new();
+		for inc in self.includes_of(path).iter() {
+			for (target, lb) in self.targets_of(inc).0.into_iter().take(MAX_TARGETS) {
+				kids.push((target, lb, inc.line));
+			}
+		}
+		let mut inner = seen.clone();
+		inner.insert(path.to_owned());
+		for (target, lb, ln) in kids.iter().take(breadth) {
+			if *left == 0 {
+				break;
+			}
+			*left -= 1;
+			node.children.push(self.down(target, Some(*lb), Some(*ln), depth - 1, &inner, breadth, left));
+		}
+		node.more = kids.len() - node.children.len();
+		node
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn up(&self, path: &str, label: Option<Label>, line: Option<usize>, depth: usize, seen: &HashSet<String>, breadth: usize, left: &mut usize) -> Node {
+		let mut node = Node { file: path.to_owned(), label, line, children: Vec::new(), more: 0 };
+		if depth == 0 || seen.contains(path) {
+			return node;
+		}
+		let refs = self.includers_of(path);
+		let mut inner = seen.clone();
+		inner.insert(path.to_owned());
+		for r in refs.iter().take(breadth) {
+			if *left == 0 {
+				break;
+			}
+			*left -= 1;
+			node.children.push(self.up(&r.src, Some(r.label), Some(r.inc.line), depth - 1, &inner, breadth, left));
+		}
+		node.more = refs.len() - node.children.len();
+		node
+	}
+}

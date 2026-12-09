@@ -314,7 +314,7 @@ fn bases(file_path: &str, path: &str, root: Option<&str>) -> Vec<String> {
 	out
 }
 
-fn glob_files(pattern: &str) -> Vec<String> {
+pub fn glob_files(pattern: &str) -> Vec<String> {
 	let options = glob::MatchOptions { case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: true };
 	let mut hits: Vec<String> = glob::glob_with(pattern, options)
 		.map(|paths| paths.filter_map(Result::ok).map(|p| p.to_string_lossy().into_owned()).filter(|p| is_file(p)).collect())
