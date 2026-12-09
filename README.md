@@ -143,6 +143,14 @@ Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude 
 {"mcpServers": {"php-include": {"command": "/path/to/php-include-lsp/bin/php-include-lsp", "args": ["mcp"]}}}
 ```
 
+## Editor clients (Neovim)
+
+An editor that talks to Intelephense directly can still use the index through the daemon. `php-include-lsp ensure` starts (or
+replaces an outdated) daemon, and the `refine` request sorts a list of diagnostics the way the LSP proxy does. A Neovim client
+(`lua/php/includes.lua` in the author's config) uses it from a `textDocument/publishDiagnostics` handler, and adds `:PhpIncluders`
+(a quickfix list of the includers, `[exact]` / `[candidate]` / `[fuzzy]`) and `:PhpVarOrigin`. Intelephense must then run with
+`diagnostics.undefinedVariables = "on"`.
+
 ## The resident daemon
 
 The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end.
