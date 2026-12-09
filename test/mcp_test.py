@@ -3,7 +3,7 @@
 import json, os, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
 tmp = tempfile.mkdtemp()
-env = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(tmp, 'run'), PHP_INCLUDE_LSP_POLL='0.5')
+env = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(tmp, 'run'), PHP_INCLUDE_LSP_POLL='0.5', PHP_INCLUDE_LSP_IDLE='20')
 os.makedirs(env['XDG_RUNTIME_DIR'])
 repo = os.path.join(tmp, 'repo'); os.makedirs(repo)
 subprocess.run(['git', '-C', repo, 'init', '-q'], check=True)
