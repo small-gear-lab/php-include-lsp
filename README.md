@@ -326,7 +326,10 @@ Measured on a repository of about 14,000 PHP and template files, 16 threads:
 
 ## Development
 
-`cargo build --release`, `cargo test --workspace`. The crates:
+`cargo build --release`, `cargo test --workspace`. The code is formatted with `cargo fmt` (`rustfmt.toml`: tabs) and has to pass
+`cargo clippy --workspace --all-targets -- -D warnings`; the lints (clippy's `all`, `pedantic`, `nursery` and `cargo` groups) are set
+once, in `[workspace.lints]` of the root `Cargo.toml`, and every crate takes them. CI (`.github/workflows/ci.yml`) runs both, the tests, and
+the daemon and MCP tests on the oldest supported compiler. The few `allow`s in the code say why in their `reason`. The crates:
 
 | crate | what it is |
 |---|---|

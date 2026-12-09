@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # requirements.txt: only the reference code and the parity scripts use it (see README), so monthly is enough
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
