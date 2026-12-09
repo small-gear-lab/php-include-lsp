@@ -23,7 +23,6 @@ from urllib.parse import unquote, urlparse, quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inject  # resolves constants in include expressions with the per-repository mapping file (.intelephense-inject.json)
-import index as incindex  # scope parsing (the reverse include index itself lives in the resident daemon)
 import daemon_client  # the resident daemon owns the reverse include index and keeps it current
 
 ROOT = os.environ.get('CLAUDE_PLUGIN_ROOT') or os.path.expanduser('~/.config/php-include-lsp')
@@ -139,7 +138,6 @@ def main(argv):
     # ---- reverse include index and variable scope inheritance (the index lives in the resident daemon) ----
     open_docs = {}      # uri -> path
     pub_seq = {}        # uri -> number of publishes (so that a stale computation cannot overwrite a newer one)
-    plain_parse = {}    # path -> (mtime, result of scope.parse), to tell the global scope from function scopes while the index is not ready
     waiting = set()     # repository roots whose readiness is being awaited
     warned = []
 
@@ -196,67 +194,18 @@ def main(argv):
             time.sleep(300)
             ask('ping', {}, 10)
 
-    def in_global_scope(path, line):
-        try:
-            mt = os.stat(path).st_mtime_ns
-            c = plain_parse.get(path)
-            if not c or c[0] != mt:
-                with open(path, encoding='utf-8', errors='replace') as f:
-                    c = plain_parse[path] = (mt, incindex.scope.parse(f.read()))
-            return incindex.scope.scope_at(c[1]['scopes'], line) == 0
-        except Exception:
-            return True
-
     def refine(uri, diags):
-        """Sort the "undefined variable" diagnostics (P1008) by the include flow, and add a hint listing the includers."""
+        """Sort the "undefined variable" diagnostics (P1008) by the include flow, and add a hint listing the includers
+        (the daemon does the work)."""
         path = path_of(uri)
         if not path:
             return diags
-        probe = ask('includers', {'path': path}) if INHERIT else None
-        ready = bool(probe and probe.get('ready'))
-        if probe and probe.get('indexed') and not ready and probe.get('root'):
-            await_ready(probe['root'])  # provisional now; re-published when the daemon has built the index
-        root = (probe or {}).get('root')
-        out = []
-        for d in diags:
-            if d.get('code') == 'P1008':
-                m = re.search(r'\$([A-Za-z_]\w*)', d.get('message', ''))
-                line = d['range']['start']['line']
-                if not ready:
-                    if in_global_scope(path, line):
-                        continue  # until the index is ready (or without a mapping file), stay silent about the global scope, like "local"
-                elif m:
-                    r = ask('classify', {'path': path, 'line': line, 'name': m.group(1)})
-                    kind, info = (r['kind'], r['info']) if r and r.get('ready') else ('drop', None)
-                    if kind == 'drop':
-                        continue
-                    d = dict(d)
-                    if kind == 'inherited':
-                        d['severity'] = 4
-                        d['message'] += f'  [defined via include flow: {os.path.relpath(info[0], root)}:{info[1] + 1}]'
-                    elif kind == 'maybe':
-                        d['severity'] = 4
-                        d['message'] += f'  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {os.path.relpath(info[0], root)}:{info[1] + 1}]'
-                    elif kind == 'missing':
-                        d['message'] += f'  [not defined in any of the {info} includers]'
-            out.append(d)
-        if ready:
-            refs = probe['includers']
-            if refs:
-                def fmt(rs):
-                    shown = ', '.join(f"{os.path.relpath(r['src'], root)}:{r['line'] + 1}" for r in rs[:5])
-                    return shown + (f' and {len(rs) - 5} more' if len(rs) > 5 else '')
-                sure = [r for r in refs if r['label'] != 'fuzzy']
-                maybe = [r for r in refs if r['label'] == 'fuzzy']
-                parts = []
-                if sure:
-                    parts.append(f'Included by {len(sure)} file(s): {fmt(sure)}')
-                if maybe:
-                    parts.append(f'possibly by {len(maybe)} more through dynamic includes: {fmt(maybe)}')
-                zero = {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 0}}
-                out.append({'range': zero, 'severity': 4, 'source': 'include-index', 'code': 'include-index',
-                            'message': '; '.join(parts)})
-        return out
+        r = ask('refine', {'path': path, 'diagnostics': diags}, 60) if INHERIT else None
+        if r is None:  # no daemon: without the include flow the P1008 cannot be told apart, so drop them like "local"
+            return [d for d in diags if d.get('code') != 'P1008']
+        if r.get('indexed') and not r.get('ready') and r.get('root'):
+            await_ready(r['root'])  # provisional now; re-published when the daemon has built the index
+        return r['diagnostics']
 
     def publish(uri):
         """Call with `state` held."""

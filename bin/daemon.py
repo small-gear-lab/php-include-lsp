@@ -15,6 +15,7 @@ Methods
   resolve_include {path, line}          -> the files each include statement on that (0-based) line points to
   variable_origin {path, line, name}    -> where a variable comes from through the include flow (see Index.origin)
   include_tree {path, depth}            -> includes and includers as trees
+  refine {path, diagnostics, hint}      -> {ready, root, diagnostics}: P1008 sorted by the include flow (+ an includers hint)
   track {path}               re-read one file now (an editor buffer was saved or changed)
   shutdown
 """
@@ -23,6 +24,7 @@ import json, os, socket, socketserver, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inject
 import index as incindex
+import refine as refiner
 
 IDLE = float(os.environ.get('PHP_INCLUDE_LSP_IDLE', 900))      # seconds without a request before exiting
 POLL = float(os.environ.get('PHP_INCLUDE_LSP_POLL', 3))        # watcher interval (mtime scan)
@@ -119,6 +121,11 @@ class Daemon:
         if method == 'shutdown':
             self.stop.set()
             return {}
+        if method == 'refine':  # works before the index is ready, and without a mapping file
+            ix = self.index_for(p['path'])
+            ready = bool(ix and ix.ready.is_set())
+            return {'indexed': ix is not None, 'ready': ready, 'root': ix.root if ix else None,
+                    'diagnostics': refiner.refine(ix, p['path'], p.get('diagnostics') or [], p.get('hint', True))}
         path = p.get('path') or (os.path.join(p['root'], 'x') if p.get('root') else None)
         ix = self.index_for(path) if path else None
         if method == 'wait':

@@ -4,6 +4,7 @@
   php-include-lsp lsp [args]     LSP proxy for Intelephense (stdio); args go to Intelephense (e.g. --stdio)
   php-include-lsp mcp            MCP server (stdio) exposing the include index as tools
   php-include-lsp daemon         the resident daemon (normally started on demand by lsp / mcp)
+  php-include-lsp ensure         make sure an up-to-date daemon is running (for editor clients)
   php-include-lsp init [args]    generate the mapping file of a repository (see php-include-lsp-init --help)
 
 Without a subcommand the arguments are those of `lsp` (so that existing `.lsp.json` files keep working).
@@ -25,6 +26,10 @@ def main(argv):
     if cmd == 'daemon':
         import daemon
         return daemon.serve()
+    if cmd == 'ensure':
+        import daemon_client
+        daemon_client.ensure()
+        return 0
     if cmd == 'init':
         os.execv(sys.executable, [sys.executable, os.path.join(HERE, 'php-include-lsp-init')] + rest)
     if cmd == 'lsp':

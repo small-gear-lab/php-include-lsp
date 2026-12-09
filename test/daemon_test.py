@@ -42,6 +42,17 @@ r = c.call('classify', {'path': part, 'line': 1, 'name': 'x'})
 assert r['kind'] == 'inherited', r
 until(lambda: c.call('ping')['roots'][0]['parsed_all'], 'background parse')
 
+# refine: the diagnostics of a front-end go through one request
+def diag(line, name):
+    return {'range': {'start': {'line': line, 'character': 5}, 'end': {'line': line, 'character': 7}}, 'severity': 1,
+            'code': 'P1008', 'message': f"Undefined variable '${name}'."}
+r = c.call('refine', {'path': part, 'diagnostics': [diag(1, 'x'), diag(1, 'nope')]})
+assert r['ready'] and r['root'] == repo
+msgs = [d['message'] for d in r['diagnostics']]
+assert any('defined via include flow' in m for m in msgs), msgs
+assert any(d.get('code') == 'include-index' for d in r['diagnostics']), msgs
+assert not any(d.get('code') == 'include-index' for d in c.call('refine', {'path': part, 'diagnostics': [], 'hint': False})['diagnostics'])
+
 # watcher: edits and new files are picked up without any request telling the daemon
 w('other.php', "<?php\ninclude ROOT . '/part.php';\n")
 until(lambda: len(c.call('includers', {'path': part})['includers']) == 2, 'new file')
