@@ -114,7 +114,7 @@ fn dirname(path: &str) -> String {
 	if !head.is_empty() && head.chars().any(|c| c != '/') { head.trim_end_matches('/').to_owned() } else { head.to_owned() }
 }
 
-fn relpath(path: &str, start: &str) -> String {
+pub fn relpath(path: &str, start: &str) -> String {
 	let start_list: Vec<String> = abspath(start).split('/').filter(|c| !c.is_empty()).map(str::to_owned).collect();
 	let path_list: Vec<String> = abspath(path).split('/').filter(|c| !c.is_empty()).map(str::to_owned).collect();
 	let common = start_list.iter().zip(&path_list).take_while(|(a, b)| a == b).count();

@@ -56,6 +56,12 @@ pub struct Edge {
 	pub patterns: Vec<(String, Label)>,
 }
 
+/// What `scan_file` read from one file.
+pub struct Scan {
+	mtime: Option<i128>,
+	edges: Option<Vec<Edge>>,
+}
+
 /// An include statement in PHP code (confirmed by the syntax tree), with its variable scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inc {
@@ -254,10 +260,7 @@ impl Index {
 	/// pay for it. The parse of a file does not depend on the others; only the cache is shared.
 	pub fn parse_all(&self, threads: usize) {
 		let threads = if threads == 0 { thread::available_parallelism().map_or(1, usize::from) } else { threads };
-		// The biggest files first: a big file started last would keep one thread busy after all the others are done.
-		let mut sized: Vec<(u64, &String)> = self.mtimes.keys().map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path)).collect();
-		sized.sort_by(|a, b| b.0.cmp(&a.0));
-		let files: Vec<&String> = sized.into_iter().map(|(_, path)| path).collect();
+		let files = self.files_by_size();
 		let next = AtomicUsize::new(0);
 		thread::scope(|scope| {
 			for _ in 0..threads {
@@ -317,10 +320,20 @@ impl Index {
 		Some(out)
 	}
 
+	/// Read one file for the index (its mtime and its include edges) without touching the index: it can run on several threads.
+	pub fn scan_file(&self, path: &str) -> Scan {
+		Scan { mtime: mtime_ns(path), edges: self.scan(path) }
+	}
+
 	/// Re-read `path` and replace its entries in the index (remove them if the file is gone).
 	pub fn update(&mut self, path: &str) {
-		let mtime = mtime_ns(path);
-		let outs = self.scan(path);
+		let scan = self.scan_file(path);
+		self.apply(path, scan);
+	}
+
+	/// Replace the entries of `path` with what `scan_file` read.
+	pub fn apply(&mut self, path: &str, scan: Scan) {
+		let Scan { mtime, edges: outs } = scan;
 		match (mtime, &outs) {
 			(Some(mt), Some(_)) => {
 				self.mtimes.insert(path.to_owned(), mt);
@@ -354,6 +367,23 @@ impl Index {
 			}
 		}
 		self.out.insert(path.to_owned(), outs);
+	}
+
+	/// Whether `path` has been read into the index.
+	pub fn is_indexed(&self, path: &str) -> bool {
+		self.out.contains_key(path)
+	}
+
+	/// How many files have been read into the index.
+	pub fn file_count(&self) -> usize {
+		self.mtimes.len()
+	}
+
+	/// The files of the index, the biggest first (the order in which to parse them on several threads).
+	pub fn files_by_size(&self) -> Vec<String> {
+		let mut sized: Vec<(u64, &String)> = self.mtimes.keys().map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path)).collect();
+		sized.sort_by(|a, b| b.0.cmp(&a.0));
+		sized.into_iter().map(|(_, path)| path.clone()).collect()
 	}
 
 	/// Reflect added, removed and modified files across the whole repository.
