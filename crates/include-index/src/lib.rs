@@ -15,7 +15,11 @@ use std::{
 	fs,
 	os::unix::fs::MetadataExt,
 	process::Command,
-	sync::{Arc, LazyLock, Mutex},
+	sync::{
+		Arc, LazyLock, Mutex,
+		atomic::{AtomicUsize, Ordering},
+	},
+	thread,
 };
 
 use include_resolver::{Label, Mapping, constants_for, find_config, glob_files, scan_line, wrappers_of};
@@ -161,6 +165,8 @@ pub struct Index {
 	fz: IndexMap<String, Vec<Fuzzy>>,
 	mtimes: HashMap<String, i128>,
 	caches: Mutex<Caches>,
+	/// One lock per file being parsed: threads that want the same file wait for the first one instead of parsing it again.
+	parsing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// What `classify` / `origin` report.
@@ -206,7 +212,7 @@ impl Index {
 	pub fn new(root: &str) -> Self {
 		let cfg = find_config(&format!("{root}/x")).map(|(_, cfg)| cfg).unwrap_or(Value::Object(Default::default()));
 		let wrappers = wrappers_of(&cfg);
-		Self { root: root.to_owned(), cfg, wrappers, out: IndexMap::new(), inc: HashMap::new(), fz: IndexMap::new(), mtimes: HashMap::new(), caches: Mutex::default() }
+		Self { root: root.to_owned(), cfg, wrappers, out: IndexMap::new(), inc: HashMap::new(), fz: IndexMap::new(), mtimes: HashMap::new(), caches: Mutex::default(), parsing: Mutex::default() }
 	}
 
 	// ---- build and update ----
@@ -242,6 +248,28 @@ impl Index {
 		for path in self.list_files() {
 			self.update(&path);
 		}
+	}
+
+	/// Read the syntax tree of every file of the index on `threads` threads (0: one per CPU), so that the first lookups do not
+	/// pay for it. The parse of a file does not depend on the others; only the cache is shared.
+	pub fn parse_all(&self, threads: usize) {
+		let threads = if threads == 0 { thread::available_parallelism().map_or(1, usize::from) } else { threads };
+		// The biggest files first: a big file started last would keep one thread busy after all the others are done.
+		let mut sized: Vec<(u64, &String)> = self.mtimes.keys().map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path)).collect();
+		sized.sort_by(|a, b| b.0.cmp(&a.0));
+		let files: Vec<&String> = sized.into_iter().map(|(_, path)| path).collect();
+		let next = AtomicUsize::new(0);
+		thread::scope(|scope| {
+			for _ in 0..threads {
+				scope.spawn(|| {
+					loop {
+						let i = next.fetch_add(1, Ordering::Relaxed);
+						let Some(path) = files.get(i) else { break };
+						self.get_parse(path);
+					}
+				});
+			}
+		});
 	}
 
 	/// Watcher step: re-read the files whose mtime changed or that are gone; with `relist`, also pick up new files.
@@ -346,15 +374,24 @@ impl Index {
 
 	pub fn get_parse(&self, path: &str) -> Arc<Parsed> {
 		let Some(mtime) = mtime_ns(path) else { return Arc::default() };
-		if let Some((mt, parsed)) = self.caches.lock().unwrap().parsed.get(path) {
-			if *mt == mtime {
-				return Arc::clone(parsed);
-			}
+		if let Some(parsed) = self.cached_parse(path, mtime) {
+			return parsed;
+		}
+		// Parse a file once even when several threads ask for it at the same time (a lookup while `parse_all` runs).
+		let lock = Arc::clone(self.parsing.lock().unwrap().entry(path.to_owned()).or_default());
+		let _guard = lock.lock().unwrap();
+		if let Some(parsed) = self.cached_parse(path, mtime) {
+			return parsed;
 		}
 		let Some(text) = read_lossy(path) else { return Arc::default() };
 		let parsed = Arc::new(php_scope::parse(text.as_bytes()));
 		self.caches.lock().unwrap().parsed.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
 		parsed
+	}
+
+	fn cached_parse(&self, path: &str, mtime: i128) -> Option<Arc<Parsed>> {
+		let caches = self.caches.lock().unwrap();
+		caches.parsed.get(path).filter(|(mt, _)| *mt == mtime).map(|(_, parsed)| Arc::clone(parsed))
 	}
 
 	/// The include statements of `path` (only those in PHP code; the word in comments or HTML is ignored).

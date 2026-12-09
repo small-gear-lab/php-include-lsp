@@ -41,6 +41,13 @@ fn main() {
 	let mut index = Index::new(&root);
 	index.build();
 	eprintln!("build: {:?}", started.elapsed());
+	let threads = std::env::var("PROBE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+	let parse_started = Instant::now();
+	index.parse_all(threads);
+	eprintln!("parse_all ({threads} threads, 0 = one per CPU): {:?}", parse_started.elapsed());
+	if std::env::var_os("PROBE_PARSE_ONLY").is_some() {
+		return;
+	}
 	let mut timing = [Duration::ZERO; 4];
 	let mut files = index.list_files();
 	files.sort();
