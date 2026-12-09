@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lsp-client", "crates/lsp-mcp"]
+members = ["crates/lsp-client", "crates/lsp-mcp", "crates/include-resolver"]
 
 [workspace.package]
 version = "0.1.0"

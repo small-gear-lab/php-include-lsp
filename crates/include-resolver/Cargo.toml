@@ -1,0 +1,13 @@
+[package]
+name = "include-resolver"
+description = "Resolve constants inside PHP include/require expressions with a per-repository mapping file (port of bin/inject.py)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+fancy-regex = "0.14"
+glob = "0.3"
+serde_json = "1.0"
