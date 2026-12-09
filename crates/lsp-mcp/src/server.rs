@@ -421,14 +421,14 @@ impl PhpLspServer {
 			.states()
 			.into_iter()
 			.enumerate()
-			.map(|(index, (root, state))| {
+			.map(|(index, (name, root, state))| {
 				let state = match state {
 					State::Stopped => "停止中".to_owned(),
 					State::Starting => "起動中".to_owned(),
 					State::Running { idle } => format!("動作中（{} 秒前に使った）", idle.as_secs()),
 				};
 				let default = if index == 0 { "（既定）" } else { "" };
-				format!("{}{default} {state}", root.display())
+				format!("{name}{default} {} {state}", root.display())
 			})
 			.collect();
 		Ok(text_result(lines.join("\n")))
@@ -489,20 +489,18 @@ impl PhpLspServer {
 #[rmcp::tool_handler(router = self.tool_router)]
 impl ServerHandler for PhpLspServer {
 	fn get_info(&self) -> ServerConfig {
-		let roots: Vec<String> = self
+		let list: Vec<String> = self
 			.workspaces
-			.roots()
+			.list()
+			.into_iter()
 			.enumerate()
-			.map(|(index, root)| {
-				if index == 0 {
-					format!("{}（既定）", root.display())
-				} else {
-					root.display().to_string()
-				}
+			.map(|(index, (name, root))| {
+				let default = if index == 0 { "・既定" } else { "" };
+				format!("{name}（{}{default}）", root.display())
 			})
 			.collect();
 		ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-			.with_instructions(format!("PHP（Intelephense）の定義・参照・型・診断を返す、読み取り専用のサーバー。最初の問い合わせは、索引ができるまで待つので時間がかかる。ワークスペース: {}。ツールの workspace で選ぶ（省略すると、file のパスで決まる）。", roots.join("、")))
+			.with_instructions(format!("PHP（Intelephense）の定義・参照・型・診断を返す、読み取り専用のサーバー。最初の問い合わせは、索引ができるまで待つので時間がかかる。ワークスペース: {}。ツールの workspace で選ぶ（省略すると、file のパスで決まる）。", list.join("、")))
 			.with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
 	}
 }

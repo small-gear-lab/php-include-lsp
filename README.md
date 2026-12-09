@@ -270,6 +270,24 @@ them. Every one is stopped after `--idle-secs` (900 by default, 0 keeps them) wi
 index stays on disk. Each workspace has an index directory of its own below `--storage-path`. The tool `workspaces` lists the
 workspaces and what their language servers are doing.
 
+The workspaces can also come from a configuration file, which gives them names: `--config PATH`, or `~/.config/php-include-lsp/workspaces.json`
+when that exists.
+
+```json
+{
+  "idle_secs": 900,
+  "workspaces": [
+    {"name": "app", "root": "~/work/app/web", "default": true},
+    {"root": "/srv/other/web"}
+  ]
+}
+```
+
+A root starts with `~/` for the home directory, or is relative to the directory of the file. A workspace without a name is named after its
+directory; the one with `"default": true` is the default (else the first one). `--workspace` adds to the workspaces of the file, and
+`--idle-secs` overrides its `idle_secs`. The `workspace` argument of a call takes a name, the whole path of a root, or the name of a
+directory, in that order. Unknown keys, repeated names and more than one default are errors.
+
 ## Editor clients (Neovim)
 
 An editor that talks to Intelephense directly can still use the index through the daemon. `php-include-lsp ensure` starts (or replaces

@@ -29,6 +29,7 @@ struct Running {
 }
 
 struct Workspace {
+	name: String,
 	root: PathBuf,
 	running: Mutex<Option<Running>>,
 }
@@ -62,12 +63,13 @@ fn storage_dir(base: &str, root: &Path) -> String {
 }
 
 impl Workspaces {
-	/// The first root is the default one. A root that is listed twice counts once.
-	pub fn new(roots: Vec<PathBuf>, launch: Launch) -> Self {
+	/// The workspaces as (name, root); the first one is the default. A root that is listed twice counts once.
+	pub fn new(workspaces: Vec<(String, PathBuf)>, launch: Launch) -> Self {
 		let mut entries: Vec<Workspace> = Vec::new();
-		for root in roots {
+		for (name, root) in workspaces {
 			if !entries.iter().any(|w| w.root == root) {
 				entries.push(Workspace {
+					name,
 					root,
 					running: Mutex::new(None),
 				});
@@ -76,46 +78,57 @@ impl Workspaces {
 		Self { entries, launch }
 	}
 
-	pub fn roots(&self) -> impl Iterator<Item = &Path> {
-		self.entries.iter().map(|w| w.root.as_path())
-	}
-
-	fn names(&self) -> String {
+	/// The workspaces as (name, root), the default one first.
+	pub fn list(&self) -> Vec<(&str, &Path)> {
 		self
 			.entries
 			.iter()
-			.map(|w| w.root.display().to_string())
-			.collect::<Vec<_>>()
-			.join(", ")
+			.map(|w| (w.name.as_str(), w.root.as_path()))
+			.collect()
 	}
 
-	/// A workspace by its root (the whole path) or by the name of its directory.
-	fn by_name(&self, name: &str) -> Result<usize, String> {
-		let wanted = Path::new(name);
-		let canonical = wanted.canonicalize().ok();
+	fn known(&self) -> String {
+		self
+			.entries
+			.iter()
+			.map(|w| format!("{}（{}）", w.name, w.root.display()))
+			.collect::<Vec<_>>()
+			.join("、")
+	}
+
+	/// A workspace by its root (the whole path), by its name, or by the name of its directory, in that order.
+	fn by_name(&self, wanted: &str) -> Result<usize, String> {
+		let path = Path::new(wanted);
+		let canonical = path.canonicalize().ok();
 		let exact = self
 			.entries
 			.iter()
-			.position(|w| w.root == wanted || canonical.as_deref() == Some(w.root.as_path()));
+			.position(|w| w.root == path || canonical.as_deref() == Some(w.root.as_path()));
 		if let Some(index) = exact {
 			return Ok(index);
 		}
-		let named: Vec<usize> = self
-			.entries
-			.iter()
-			.enumerate()
-			.filter(|(_, w)| w.root.file_name().is_some_and(|n| n == name))
-			.map(|(index, _)| index)
-			.collect();
-		match named.as_slice() {
+		let find = |same: &dyn Fn(&Workspace) -> bool| -> Vec<usize> {
+			self
+				.entries
+				.iter()
+				.enumerate()
+				.filter(|(_, w)| same(w))
+				.map(|(index, _)| index)
+				.collect()
+		};
+		let mut found = find(&|w| w.name == wanted);
+		if found.is_empty() {
+			found = find(&|w| w.root.file_name().is_some_and(|n| n == wanted));
+		}
+		match found.as_slice() {
 			[index] => Ok(*index),
 			[] => Err(format!(
-				"不明なワークスペース: {name}（使えるのは: {}）",
-				self.names()
+				"不明なワークスペース: {wanted}（使えるのは: {}）",
+				self.known()
 			)),
 			_ => Err(format!(
-				"{name} という名前のワークスペースが複数ある。パス全体で指定する（{}）",
-				self.names()
+				"{wanted} という名前のワークスペースが複数ある。パス全体で指定する（{}）",
+				self.known()
 			)),
 		}
 	}
@@ -221,7 +234,7 @@ impl Workspaces {
 		}
 	}
 
-	pub fn states(&self) -> Vec<(&Path, State)> {
+	pub fn states(&self) -> Vec<(&str, &Path, State)> {
 		self
 			.entries
 			.iter()
@@ -237,7 +250,7 @@ impl Workspaces {
 								idle: running.last_used.elapsed(),
 							})
 					});
-				(workspace.root.as_path(), state)
+				(workspace.name.as_str(), workspace.root.as_path(), state)
 			})
 			.collect()
 	}
@@ -256,6 +269,19 @@ mod tests {
 		}
 	}
 
+	/// Named after the directories, as when the configuration gives no names.
+	fn named(roots: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+		roots
+			.into_iter()
+			.map(|root| {
+				(
+					root.file_name().unwrap().to_string_lossy().into_owned(),
+					root,
+				)
+			})
+			.collect()
+	}
+
 	fn touch(path: &Path) {
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(path, "<?php\n").unwrap();
@@ -271,7 +297,7 @@ mod tests {
 		}
 		touch(&b.join("only_b.php"));
 		touch(&inner.join("deep.php"));
-		let two = Workspaces::new(vec![a.clone(), b.clone()], launch());
+		let two = Workspaces::new(named(vec![a.clone(), b.clone()]), launch());
 		// nothing says which: the first
 		assert_eq!(two.pick(None, None), Ok(0));
 		assert_eq!(two.pick(Some(""), Some("nope.php")), Ok(0));
@@ -288,21 +314,29 @@ mod tests {
 		assert_eq!(two.pick(None, Some("only_b.php")), Ok(1));
 		assert_eq!(two.pick(None, Some("both.php")), Ok(0));
 		// nested workspaces: the deepest one
-		let nested = Workspaces::new(vec![a.clone(), inner.clone()], launch());
+		let nested = Workspaces::new(named(vec![a.clone(), inner.clone()]), launch());
 		assert_eq!(nested.pick(None, inner.join("deep.php").to_str()), Ok(1));
 		assert_eq!(nested.pick(None, a.join("both.php").to_str()), Ok(0));
+		// a configured name comes before the name of a directory
+		let renamed = Workspaces::new(
+			vec![("b".to_owned(), a.clone()), ("front".to_owned(), b)],
+			launch(),
+		);
+		assert_eq!(renamed.pick(Some("b"), None), Ok(0));
+		assert_eq!(renamed.pick(Some("front"), None), Ok(1));
+		assert_eq!(renamed.list()[1].0, "front");
 		// two directories with the same name need the whole path
 		let (x1, x2) = (base.join("one/x"), base.join("two/x"));
 		touch(&x1.join("f.php"));
 		touch(&x2.join("f.php"));
-		let same = Workspaces::new(vec![x1, x2.clone()], launch());
+		let same = Workspaces::new(named(vec![x1, x2.clone()]), launch());
 		assert!(same.pick(Some("x"), None).unwrap_err().contains("複数"));
 		assert_eq!(same.pick(Some(x2.to_str().unwrap()), None), Ok(1));
 		// a root listed twice counts once
 		assert_eq!(
-			Workspaces::new(vec![a.clone(), a], launch())
-				.roots()
-				.count(),
+			Workspaces::new(named(vec![a.clone(), a]), launch())
+				.list()
+				.len(),
 			1
 		);
 		let _ = std::fs::remove_dir_all(&base);
