@@ -24,8 +24,10 @@ MAX_CANDIDATES = 30  # when a variable turns into a glob and matches more files 
 # is skipped, and the expression inside is read.
 _WRAP = r'[A-Za-z_]\w*(?:(?:::|->)[A-Za-z_]\w*\(\s*\)\s*)*(?:::|->)[A-Za-z_]\w*\(\s*'
 _STMT = re.compile(r'\b(?:include|require)(?:_once)?\b\s*\(?\s*(?:' + _WRAP + r')*')
-# One element of the expression: CONSTANT / 'literal' / "literal (may contain {$var} or $var)" / $variable (subscripts and ->prop allowed)
-_PART = re.compile(r"""\s*(?:([A-Z][A-Z0-9_]*)(?![\w(:])|'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|(\$[A-Za-z_]\w*(?:\[[^\]]*\]|->\w+)*))\s*""")
+# One element of the expression: CONSTANT / 'literal' / "literal (may contain {$var} or $var)" / $variable (subscripts and ->prop
+# allowed) / __DIR__, __FILE__, dirname(__FILE__), dirname(__DIR__, 2), dirname(dirname(__FILE__)) ...
+_DIRNAME = r'((?:dirname\s*\(\s*)*(?:__DIR__|__FILE__)(?:\s*,\s*\d+)?(?:\s*\))*)'
+_PART = re.compile(r"""\s*(?:([A-Z][A-Z0-9_]*)(?![\w(:])|'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|(\$[A-Za-z_]\w*(?:\[[^\]]*\]|->\w+)*)|""" + _DIRNAME + r""")\s*""")
 _INTERP = re.compile(r'\{\$[^}]*\}|\$[A-Za-z_]\w*(?:\[[^\]]*\]|->\w+)*')
 
 
@@ -79,7 +81,22 @@ def _with_alternates(root, paths, alternates):
 _UNRESOLVED = object()  # a constant in the expression is not in the mapping
 
 
-def _parse(line, m, consts, root):
+def _dir_of(expr, file_path):
+    """The path that a __DIR__ / __FILE__ / dirname(...) expression stands for, or None without a file path."""
+    if not file_path:
+        return None
+    path = os.path.abspath(file_path)
+    k = expr.count('dirname')
+    num = re.search(r',\s*(\d+)', expr)
+    levels = k + (int(num.group(1)) - 1 if num else 0)
+    if '__DIR__' in expr:
+        path = os.path.dirname(path)
+    for _ in range(levels):
+        path = os.path.dirname(path)
+    return path
+
+
+def _parse(line, m, consts, root, file_path=None):
     """Read the expression of include statement m.
     Returns (end column, joined path, whether a variable became '*'), None if the expression cannot be read,
     or _UNRESOLVED if a constant is not in the mapping."""
@@ -88,11 +105,16 @@ def _parse(line, m, consts, root):
         pm = _PART.match(line, pos)
         if not pm:
             break
-        const, s1, s2, var = pm.groups()
+        const, s1, s2, var, dirx = pm.groups()
         if const is not None:
             if const not in consts or root is None:
                 return _UNRESOLVED
             parts.append(os.path.join(root, consts[const]))
+        elif dirx is not None:
+            d = _dir_of(dirx, file_path)
+            if d is None:
+                return _UNRESOLVED
+            parts.append(d)
         elif var is not None:
             parts.append('*'); dynamic = True
         elif s1 is not None:
@@ -152,7 +174,7 @@ def include_paths(file_path, line, col, consts=None, root=None, wrappers=None):
     if consts is None:
         root, consts, wrappers = config_for(file_path)
     for m in _STMT.finditer(line):
-        r = _parse(line, m, consts, root)
+        r = _parse(line, m, consts, root, file_path)
         if r is _UNRESOLVED:
             return []
         if r is None:
@@ -186,7 +208,7 @@ def scan_line(file_path, line, consts, root, wrappers=None):
     empty, so that callers can tell there is an include whose target is unknown."""
     out = []
     for m in _STMT.finditer(line):
-        r = _parse(line, m, consts, root)
+        r = _parse(line, m, consts, root, file_path)
         if r is None or r is _UNRESOLVED:
             out.append((m.start(), m.end(), [], []))
             continue
