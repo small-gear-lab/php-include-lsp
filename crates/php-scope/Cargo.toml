@@ -1,0 +1,12 @@
+[package]
+name = "php-scope"
+description = "Variable scopes, variable definitions and include statements of a PHP file, from its tree-sitter syntax tree (port of bin/scope_ts.py)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+streaming-iterator = "0.1"
+tree-sitter = "0.27"
+tree-sitter-php = "0.25.2"
