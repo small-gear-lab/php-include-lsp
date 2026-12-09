@@ -165,7 +165,7 @@ def main(argv):
             try:
                 while True:
                     r = ask('wait', {'root': root, 'timeout': 60}, 90)
-                    if r is None or r.get('ready') or not r.get('indexed'):
+                    if r is None or r.get('ready'):
                         break
             finally:
                 with state:
@@ -203,8 +203,9 @@ def main(argv):
         r = ask('refine', {'path': path, 'diagnostics': diags}, 60) if INHERIT else None
         if r is None:  # no daemon: without the include flow the P1008 cannot be told apart, so drop them like "local"
             return [d for d in diags if d.get('code') != 'P1008']
-        if r.get('indexed') and not r.get('ready') and r.get('root'):
-            await_ready(r['root'])  # provisional now; re-published when the daemon has built the index
+        meta = r.get('meta') or {}
+        if meta.get('provisional') and meta.get('root'):
+            await_ready(meta['root'])  # provisional now; re-published when the daemon has built the index
         return r['diagnostics']
 
     def publish(uri):

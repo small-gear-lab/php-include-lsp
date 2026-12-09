@@ -5,7 +5,7 @@ import json, os, sys, threading
 import daemon_client
 
 PROTOCOL = '2025-06-18'
-READY_TIMEOUT = 180  # seconds a tool call waits for the index to be built
+READY_WAIT = 20  # seconds a tool call waits for the index to be built; after that it answers provisionally
 
 FILE = {'type': 'string', 'description': 'PHP / template file, absolute or relative to the working directory'}
 TOOLS = [
@@ -35,15 +35,28 @@ class ToolError(Exception):
     pass
 
 
+_tl = threading.local()  # the meta of the reply that a tool call is answering from (each call runs in its own thread)
+
+
 def _ask(method, params):
-    """A request to the daemon, waiting until the index of the file's repository is ready."""
-    r = daemon_client.call('wait', {'path': params['path'], 'timeout': READY_TIMEOUT}, READY_TIMEOUT + 10)
-    if not r.get('indexed'):
-        raise ToolError('No .intelephense-inject.json was found at or above this file, so there is no include index for it '
-                        '(create one with `php-include-lsp init`).')
-    if not r.get('ready'):
-        raise ToolError(f'The include index is still being built (waited {READY_TIMEOUT}s). Try again shortly.')
-    return daemon_client.call(method, params, 120)
+    """A request to the daemon. It waits a little for the index of the file's repository; if the index is still being built
+    the answer is provisional (see `_provisional`)."""
+    try:
+        daemon_client.call('wait', {'path': params['path'], 'timeout': READY_WAIT}, READY_WAIT + 10)
+        r = daemon_client.call(method, params, 120)
+    except daemon_client.DaemonError as e:
+        if e.code == 'no_mapping_file':
+            raise ToolError('No .intelephense-inject.json was found at or above this file, so there is no include index for it '
+                            '(create one with `php-include-lsp init`).')
+        raise
+    _tl.meta = r['meta']
+    return r
+
+
+def _provisional(meta):
+    p = meta['progress']
+    return (f"\n\n[provisional: the include index is still being built ({p['done']} of {p['total']} files read), so includers "
+            f"and include flows may be missing from this answer; ask again shortly]")
 
 
 def _file(args):
@@ -67,7 +80,7 @@ def _rel(root, p):
 def who_includes(args):
     path = _file(args)
     r = _ask('includers', {'path': path})
-    root, refs = r['root'], r['includers']
+    root, refs = r['meta']['root'], r['includers']
     if not refs:
         return f'No file includes {_rel(root, path)}.'
     lines = [f"{x['label']:<9} {_rel(root, x['src'])}:{x['line'] + 1}" + ('' if x['scope'] == 0 else '  (inside a function)') for x in refs]
@@ -78,7 +91,7 @@ def who_includes(args):
 def resolve_include(args):
     path, line = _file(args), _line(args)
     r = _ask('resolve_include', {'path': path, 'line': line})
-    root, incs = r['root'], r['includes']
+    root, incs = r['meta']['root'], r['includes']
     if not incs:
         return f'No include statement on {_rel(root, path)}:{line + 1}.'
     out = []
@@ -91,7 +104,7 @@ def resolve_include(args):
         elif not i['targets']:
             out.append(head + ': matches no existing file')
         else:
-            out.append(head + ':\n' + '\n'.join(f'  {label:<9} {_rel(root, t)}' for t, label in i['targets']))
+            out.append(head + ':\n' + '\n'.join(f"  {t['label']:<9} {_rel(root, t['file'])}" for t in i['targets']))
     return '\n'.join(out)
 
 
@@ -101,14 +114,14 @@ def variable_origin(args):
     if not name:
         raise ToolError('`name` is required')
     r = _ask('variable_origin', {'path': path, 'line': line, 'name': name})
-    root, kind, info = r['root'], r['kind'], r['info']
+    root, kind, info = r['meta']['root'], r['kind'], r['info']
     where = f'${name} at {_rel(root, path)}:{line + 1}'
     if kind == 'own':
-        return f'{where} is defined earlier in the same file (line {info[1] + 1}).'
+        return f'{where} is defined earlier in the same file (line {info['line'] + 1}).'
     if kind == 'inherited':
-        return f'{where} is defined in {_rel(root, info[0])}:{info[1] + 1}, reached through exact include edges only (statically resolved; not a guarantee that it is set at run time).'
+        return f'{where} is defined in {_rel(root, info['file'])}:{info['line'] + 1}, reached through exact include edges only (statically resolved; not a guarantee that it is set at run time).'
     if kind == 'maybe':
-        return f'{where} may be defined in {_rel(root, info[0])}:{info[1] + 1}, but only through a candidate or fuzzy include edge (less reliable).'
+        return f'{where} may be defined in {_rel(root, info['file'])}:{info['line'] + 1}, but only through a candidate or fuzzy include edge (less reliable).'
     if kind == 'missing':
         return f'{where} is not defined in any of the {info} includers.'
     if kind == 'undefined':
@@ -130,7 +143,7 @@ def include_tree(args):
     path = _file(args)
     depth = max(1, min(int(args.get('depth') or 2), 5))
     r = _ask('include_tree', {'path': path, 'depth': depth})
-    root, t = r['root'], r['tree']
+    root, t = r['meta']['root'], r['tree']
     out = ['Includes:']
     _render(root, t['includes'], 1, out, top=False)
     if len(out) == 1:
@@ -159,8 +172,11 @@ def respond(msg):
         fn = HANDLERS.get(params.get('name'))
         if fn is None:
             raise KeyError(f"unknown tool {params.get('name')}")
+        _tl.meta = None
         try:
             text, err = fn(params.get('arguments') or {}), False
+            if _tl.meta and _tl.meta.get('provisional'):
+                text += _provisional(_tl.meta)
         except ToolError as e:
             text, err = str(e), True
         except Exception as e:

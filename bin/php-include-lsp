@@ -52,8 +52,11 @@ def main(argv):
         import mcp_server
         return mcp_server.main()
     if cmd == 'daemon':
-        import daemon
-        return daemon.serve()
+        import daemon_client
+        if not os.access(daemon_client.BINARY, os.X_OK):
+            sys.stderr.write('php-include-lsp: %s is missing; run `cargo build --release`\n' % daemon_client.BINARY)
+            return 1
+        os.execv(daemon_client.BINARY, [daemon_client.BINARY])
     if cmd == 'ensure':
         import daemon_client
         daemon_client.ensure()

@@ -1,0 +1,203 @@
+//! The methods of the daemon. A reply is `{id, ok: true, result, meta}` or `{id, ok: false, error: {code, message}}`;
+//! `meta` says which index the result comes from (see `Repo::meta`): while it is being built, `meta.provisional` is true.
+
+use std::{
+	collections::HashMap,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicU64, Ordering},
+	},
+	time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use include_index::{Flow, Node};
+use include_resolver::{CONFIG_NAME, find_config};
+use serde_json::{Value, json};
+
+use crate::{refine, repo::Repo};
+
+/// Bumped when a request or a reply changes its shape: a client asks for this one and replaces a daemon that has another.
+pub const PROTOCOL: u32 = 1;
+const MAX_CHILD_ROOTS: usize = 10;
+
+pub struct Failure {
+	pub code: &'static str,
+	pub message: String,
+}
+
+fn fail<T>(code: &'static str, message: impl Into<String>) -> Result<T, Failure> {
+	Err(Failure { code, message: message.into() })
+}
+
+type Reply = Result<(Value, Option<Value>), Failure>;
+
+pub struct Daemon {
+	repos: Mutex<HashMap<String, Arc<Repo>>>,
+	last_request: AtomicU64,
+	pub stop: AtomicBool,
+	binary: Value,
+}
+
+fn now_secs() -> u64 {
+	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Daemon {
+	pub fn new() -> Self {
+		let exe = std::env::current_exe().ok();
+		let mtime = exe.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+		let binary = json!({"path": exe.map(|p| p.to_string_lossy().into_owned()), "mtime_ns": mtime.to_string()});
+		Self { repos: Mutex::default(), last_request: AtomicU64::new(now_secs()), stop: AtomicBool::new(false), binary }
+	}
+
+	pub fn idle_for(&self) -> Duration {
+		Duration::from_secs(now_secs().saturating_sub(self.last_request.load(Ordering::Relaxed)))
+	}
+
+	pub fn repos(&self) -> Vec<Arc<Repo>> {
+		self.repos.lock().unwrap().values().cloned().collect()
+	}
+
+	fn ensure(&self, root: &str) -> Arc<Repo> {
+		let mut repos = self.repos.lock().unwrap();
+		Arc::clone(repos.entry(root.to_owned()).or_insert_with(|| Repo::open(root)))
+	}
+
+	/// The repository of the file `path` (the directory that holds the mapping file at or above it).
+	fn repo_for(&self, path: &str) -> Option<Arc<Repo>> {
+		find_config(path).map(|(root, _)| self.ensure(&root))
+	}
+
+	/// The mapping-file repository at or above `folder`; else the ones directly below it.
+	fn roots_for(folder: &str) -> Vec<String> {
+		if let Some((root, _)) = find_config(&format!("{folder}/x")) {
+			return vec![root];
+		}
+		let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+		let mut names: Vec<String> = entries.flatten().filter(|e| e.path().join(CONFIG_NAME).is_file()).map(|e| e.path().to_string_lossy().into_owned()).collect();
+		names.sort();
+		names.truncate(MAX_CHILD_ROOTS);
+		names
+	}
+
+	/// Answer one request line (a JSON object); returns the reply line.
+	pub fn respond(&self, line: &str) -> String {
+		self.last_request.store(now_secs(), Ordering::Relaxed);
+		let request: Value = match serde_json::from_str(line) {
+			Ok(v) => v,
+			Err(e) => return json!({"id": null, "ok": false, "error": {"code": "bad_request", "message": e.to_string()}}).to_string(),
+		};
+		let id = request.get("id").cloned().unwrap_or(Value::Null);
+		let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+		let empty = json!({});
+		let params = request.get("params").unwrap_or(&empty);
+		match self.handle(method, params) {
+			Ok((result, meta)) => json!({"id": id, "ok": true, "result": result, "meta": meta}),
+			Err(f) => {
+				eprintln!("daemon: request {method} failed: {}: {}", f.code, f.message);
+				json!({"id": id, "ok": false, "error": {"code": f.code, "message": f.message}})
+			}
+		}
+		.to_string()
+	}
+
+	fn handle(&self, method: &str, p: &Value) -> Reply {
+		let text = |key: &str| p.get(key).and_then(Value::as_str);
+		let number = |key: &str| p.get(key).and_then(Value::as_u64);
+		match method {
+			"ping" => {
+				let repos: Vec<Value> = self
+					.repos()
+					.iter()
+					.map(|r| json!({"root": r.root, "state": r.meta()["state"], "warm": r.is_warm(), "files": r.file_count(), "progress": r.progress()}))
+					.collect();
+				return Ok((json!({"pid": std::process::id(), "protocol": PROTOCOL, "binary": self.binary, "repos": repos}), None));
+			}
+			"shutdown" => {
+				self.stop.store(true, Ordering::SeqCst);
+				return Ok((json!({}), None));
+			}
+			"open" => {
+				let folder = text("folder").ok_or_else(|| Failure { code: "bad_request", message: "folder is required".into() })?;
+				let roots: Vec<String> = Self::roots_for(folder).iter().map(|r| self.ensure(r).root.clone()).collect();
+				return Ok((json!({"roots": roots}), None));
+			}
+			_ => {}
+		}
+		// the methods about a file (or a repository root)
+		let path = match (text("path"), text("root")) {
+			(Some(path), _) => path.to_owned(),
+			(None, Some(root)) => format!("{root}/x"),
+			(None, None) => return fail("bad_request", "path is required"),
+		};
+		let repo = self.repo_for(&path);
+		if method == "refine" {
+			// works before the index is ready, and without a mapping file
+			let diagnostics: Vec<Value> = p.get("diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
+			let hint = p.get("hint").and_then(Value::as_bool).unwrap_or(true);
+			return Ok(match &repo {
+				Some(repo) => {
+					let index = repo.index.read().unwrap();
+					(json!({"diagnostics": refine::refine(Some(&index), repo.is_ready(), &path, &diagnostics, hint)}), Some(repo.meta()))
+				}
+				None => (json!({"diagnostics": refine::refine(None, false, &path, &diagnostics, hint)}), Some(json!({"root": null, "state": "no_mapping_file", "provisional": false}))),
+			});
+		}
+		let Some(repo) = repo else { return fail("no_mapping_file", format!("no {CONFIG_NAME} at or above {path}")) };
+		if method == "wait" {
+			let ready = repo.wait_ready(Duration::from_secs_f64(p.get("timeout").and_then(Value::as_f64).unwrap_or(60.0)));
+			return Ok((json!({"ready": ready}), Some(repo.meta())));
+		}
+		if method == "track" {
+			if repo.is_ready() {
+				let mut index = repo.index.write().unwrap();
+				index.update(&path);
+				if repo.is_warm() {
+					index.get_parse(&path);
+				}
+			}
+			return Ok((json!({}), Some(repo.meta())));
+		}
+		repo.ensure_scanned(&path); // while the index is being built: this file's own edges are there at once
+		let index = repo.index.read().unwrap();
+		let result = match method {
+			"includers" => json!({"includers": index.includers_of(&path).iter().map(|r| json!({"src": r.src, "line": r.inc.line, "col": r.inc.col, "end": r.inc.end, "label": r.label.as_str(), "scope": r.inc.scope})).collect::<Vec<_>>()}),
+			"classify" | "variable_origin" => {
+				let line = number("line").ok_or_else(|| Failure { code: "bad_request", message: "line is required".into() })? as usize;
+				let name = text("name").ok_or_else(|| Failure { code: "bad_request", message: "name is required".into() })?;
+				let flow = if method == "classify" { index.classify(&path, line, name) } else { index.origin(&path, line, name) };
+				let (kind, info) = flow_json(&flow);
+				json!({"kind": kind, "info": info})
+			}
+			"resolve_include" => {
+				let line = number("line").ok_or_else(|| Failure { code: "bad_request", message: "line is required".into() })? as usize;
+				json!({"includes": index.resolve(&path, line).iter().map(|r| json!({"col": r.col, "scope": r.scope, "known": r.known, "vague": r.vague, "targets": r.targets.iter().map(|(f, l)| json!({"file": f, "label": l.as_str()})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+			}
+			"include_tree" => {
+				let depth = number("depth").unwrap_or(2) as usize;
+				let (down, up) = index.tree(&path, depth, 30, 300);
+				json!({"tree": {"includes": node_json(&down), "included_by": node_json(&up)}})
+			}
+			other => return fail("unknown_method", format!("unknown method {other}")),
+		};
+		Ok((result, Some(repo.meta())))
+	}
+}
+
+fn flow_json(flow: &Flow) -> (&'static str, Value) {
+	let at = |file: &String, line: &usize| json!({"file": file, "line": line});
+	match flow {
+		Flow::Own(f, l) => ("own", at(f, l)),
+		Flow::Inherited(f, l) => ("inherited", at(f, l)),
+		Flow::Maybe(f, l) => ("maybe", at(f, l)),
+		Flow::Missing(n) => ("missing", json!(n)),
+		Flow::Drop => ("drop", Value::Null),
+		Flow::Unknown => ("unknown", Value::Null),
+		Flow::Keep => ("keep", Value::Null),
+		Flow::Undefined => ("undefined", Value::Null),
+	}
+}
+
+fn node_json(node: &Node) -> Value {
+	json!({"file": node.file, "label": node.label.map(|l| l.as_str()), "line": node.line, "more": node.more, "children": node.children.iter().map(node_json).collect::<Vec<_>>()})
+}

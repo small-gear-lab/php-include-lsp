@@ -27,9 +27,15 @@ Everything else is passed through to Intelephense untouched.
 - `bin/php-include-lsp-init`: (`php-include-lsp init`) generates the mapping file of a repository from its `define()` calls
 - `bin/inject.py`: the mapping file and the include expression resolver
 - `bin/index.py`: the reverse include index and variable scope inheritance
-- `bin/daemon.py`, `bin/daemon_client.py`: the resident daemon that owns the indexes, and the client that starts it on demand
+- `bin/daemon_client.py`: the client of the resident daemon (the Rust `php-include-daemon`); starts it on demand and replaces an outdated one
 - `bin/scope_ts.py`: the same extraction (variable definitions, scopes, include statements) from the tree-sitter syntax tree
 - `bin/scope.py`: a small regex lexer with the same output, used when tree-sitter is not installed
+- `crates/`: the Rust workspace (`cargo build --release`), which is replacing the Python code step by step. Each crate is a port that
+  is checked against the Python code on a real repository (`test/*_parity.py` next to the crate's `*_scan` / `*_probe` tool):
+  - `include-resolver` (port of `inject.py`), `php-scope` (port of `scope_ts.py`), `include-index` (port of `index.py`: the reverse
+    index, the variable flow, the include trees; the syntax trees are read on several threads, each file once, the biggest first)
+  - `include-daemon` (`php-include-daemon`): the resident daemon, see below
+  - `lsp-client` and `lsp-mcp` (`php-lsp-mcp`): the MCP adapter for clients without LSP support (Codex), see below
 - `test/`: `scope_test.py` (no dependencies), `diag.py` (diagnostic counts per code), `smoke.py` (LSP smoke test)
 
 Requires Python 3.9+ and the `intelephense` npm package (a Premium licence key is optional; it enables the paid features).
@@ -180,23 +186,31 @@ replaces an outdated) daemon, and the `refine` request sorts a list of diagnosti
 
 The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end.
 
-- The proxy starts it on demand (`bin/daemon.py`, detached) and, at `initialize`, tells it the workspace folders. The daemon looks for
-  the mapping file at or above each folder, else directly below it (up to 10 repositories), and builds the include edges and parses
-  every file's variable definitions in the background. Diagnostics stay provisional (global-scope "undefined variable" hidden) and
-  are re-published when the edges are ready, so a request only reads the finished index.
+- The proxy starts it on demand (`target/release/php-include-daemon`, detached) and, at `initialize`, tells it the workspace folders.
+  The daemon looks for the mapping file at or above each folder, else directly below it (up to 10 repositories). It builds the
+  include edges (read on several threads, put into the index in batches), then reads the syntax trees in the background.
+- **Answers while the index is being built are provisional.** The daemon answers at once from the files read so far (the file that
+  a request is about is read first), and says so: `meta.provisional` is true and `meta.progress` is `{done, total}`. The LSP proxy
+  keeps the global-scope "undefined variable" diagnostics hidden and re-publishes them when the edges are ready; the MCP tools add a
+  note to their answer. Once the edges are in, nothing is provisional (the syntax trees are read on demand while they are not warm).
 - A watcher thread re-reads files whose mtime changed every 3 s and lists the repository for new or removed files every 30 s
   (`PHP_INCLUDE_LSP_POLL` changes the interval). The proxy also reports saved files to the daemon.
-- Protocol: one JSON object per line over a Unix socket (`$XDG_RUNTIME_DIR/php-include-lsp/daemon.sock`, mode 0600); see the
-  docstring of `bin/daemon.py`. Log: `daemon.log` next to the socket.
-- The daemon exits after 15 minutes without a request (`PHP_INCLUDE_LSP_IDLE`; the proxy pings it while it is alive), and a client
-  replaces a daemon that was started from older code.
+- Protocol: one JSON object per line over a Unix socket (`$XDG_RUNTIME_DIR/php-include-lsp/daemon.sock`, mode 0600). A request is
+  `{id, method, params}`; a reply is `{id, ok: true, result, meta}` or `{id, ok: false, error: {code, message}}` (`no_mapping_file`,
+  `bad_request`, `unknown_method`). `meta` is `{root, state: "indexing"|"ready", provisional, progress: {done, total}, warm}`.
+  Methods: `ping`, `open`, `wait`, `track`, `includers`, `classify`, `variable_origin`, `resolve_include`, `include_tree`, `refine`,
+  `shutdown` (see `crates/include-daemon/src/handlers.rs`). Log: `daemon.log` next to the socket.
+- The daemon exits after 15 minutes without a request (`PHP_INCLUDE_LSP_IDLE`; the proxy pings it while it is alive). `ping` reports
+  the protocol number and the modification time of the binary; a client replaces a daemon that has another protocol or was started
+  from an older build. `PHP_INCLUDE_LSP_BUILD_DELAY_MS` slows the build down (for tests).
 
 ## Tests
 
 ```
 test/scope_test.py                       # lexer and inheritance, no dependencies
-test/daemon_test.py                      # daemon: background build, watcher, replacement, idle exit
+test/daemon_test.py                      # daemon: provisional answers during the build, lookups, watcher, replacement, idle exit
 test/mcp_test.py                         # the MCP server over stdio
+test/inject_parity.py / scope_parity.py / index_parity.py   # Python output in the format of the Rust tools (diff them)
 test/diag.py <root> <file>...            # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)
 test/smoke.py <root> <file> <line> <col> <symbol>
 ```

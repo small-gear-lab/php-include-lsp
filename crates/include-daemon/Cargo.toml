@@ -1,0 +1,20 @@
+[package]
+name = "include-daemon"
+description = "The resident daemon: owns the reverse include index of every repository, builds it in the background and keeps it current"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-include-daemon"
+path = "src/main.rs"
+
+[dependencies]
+include-index = { path = "../include-index" }
+include-resolver = { path = "../include-resolver" }
+libc = "0.2"
+php-scope = { path = "../php-scope" }
+regex = "1"
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
