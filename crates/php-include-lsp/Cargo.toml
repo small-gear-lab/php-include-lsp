@@ -1,0 +1,19 @@
+[package]
+name = "php-include-lsp"
+description = "An LSP front-end for Intelephense that understands include/require, and the entry point of the tools (lsp, mcp, daemon, ensure, init, lsp-mcp)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-include-lsp"
+path = "src/main.rs"
+
+[dependencies]
+include-client = { path = "../include-client" }
+include-resolver = { path = "../include-resolver" }
+lsp-client = { path = "../lsp-client" }
+regex = "1"
+serde_json = { version = "1.0", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time"] }

@@ -71,7 +71,7 @@ pub struct Statement {
 
 // ---- os.path ----
 
-fn normpath(path: &str) -> String {
+pub fn normpath(path: &str) -> String {
 	if path.is_empty() {
 		return ".".to_owned();
 	}

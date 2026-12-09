@@ -1,0 +1,543 @@
+//! An LSP front-end for Intelephense (stdio) that understands include/require. Runs two Intelephense versions in parallel.
+//!
+//! What it does
+//! 1. Answers configuration requests: Claude Code does not answer the server's `workspace/configuration` requests, but
+//!    Intelephense reads settings such as `files.associations` (index .tpl as PHP) through them, so the proxy intercepts the
+//!    requests and answers with the `settings` of the plugin's `.lsp.json`.
+//! 2. Runs two versions in parallel: Intelephense reports diagnostics for a single PHP version only, so two processes are
+//!    started. The primary (settings from `.lsp.json`) answers every request and reports diagnostics for its PHP version. The
+//!    secondary (`secondary` in `proxy.json`, e.g. phpVersion 7.2) receives only file open/close/change notifications and
+//!    returns only diagnostics: those identical to the primary's (same range and code) are dropped, the rest get a label prefix
+//!    and are merged into the primary's.
+//! 3. Resolves constants in include expressions with a per-repository mapping file (go to definition on include statements),
+//!    asks the resident daemon for the reverse include index (findReferences at line 1, column 1 of a file) and sorts
+//!    "undefined variable" diagnostics by the include flow.
+//!
+//! Everything else passes through unchanged. stdout is reserved for the LSP protocol; logs go to stderr.
+//! Config directory: `$CLAUDE_PLUGIN_ROOT` (set by Claude Code) or `~/.config/php-include-lsp`, with `.lsp.json` and `proxy.json`.
+//! The Intelephense binary: `$INTELEPHENSE_BIN`, else `intelephense` on PATH. Node memory limit: `--max-old-space-size=4096` per
+//! process unless `NODE_OPTIONS` is set.
+
+use std::{
+	collections::{HashMap, HashSet},
+	path::{Path, PathBuf},
+	process::Stdio,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
+
+use include_client::{Client, Reply};
+use include_resolver::{find_config, include_paths};
+use lsp_client::{path_to_uri, read_frame, uri_to_path, write_frame};
+use serde_json::{Value, json};
+use tokio::{
+	io::BufReader,
+	process::{Child, Command},
+	sync::mpsc,
+};
+
+/// What goes to a process or to the client: a message body, or `None` to close the stream.
+type Tx = mpsc::UnboundedSender<Option<Vec<u8>>>;
+
+struct Config {
+	intelephense: String,
+	lsp_settings: Value,
+	secondary: Option<Value>,
+	/// scopeInheritance.enabled in proxy.json (on when absent): Intelephense runs with undefinedVariables "on" and the
+	/// "undefined variable" diagnostics are sorted by whether the include flow defines the variable.
+	inherit: bool,
+}
+
+fn config_dir() -> PathBuf {
+	std::env::var_os("CLAUDE_PLUGIN_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/php-include-lsp"))
+}
+
+fn load_json(name: &str) -> Value {
+	let path = config_dir().join(name);
+	match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+		Ok(v) => v,
+		Err(e) => {
+			eprintln!("php-include-lsp: cannot read {name}: {e}");
+			json!({})
+		}
+	}
+}
+
+fn find_in_path(name: &str) -> Option<String> {
+	std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+impl Config {
+	fn load() -> Self {
+		let lsp = load_json(".lsp.json");
+		let proxy = load_json("proxy.json");
+		let lsp_settings = lsp.as_object().and_then(|o| o.values().next()).cloned().unwrap_or(json!({}));
+		let secondary = proxy.get("secondary").filter(|s| s["enabled"].as_bool().unwrap_or(false)).cloned();
+		let inherit = proxy["scopeInheritance"]["enabled"].as_bool().unwrap_or(true);
+		let intelephense = std::env::var("INTELEPHENSE_BIN").ok().filter(|v| !v.is_empty()).or_else(|| find_in_path("intelephense")).unwrap_or_else(|| "intelephense".to_owned());
+		Self { intelephense, lsp_settings: lsp_settings.clone(), secondary, inherit }
+	}
+
+	/// The `settings` of `.lsp.json` for a server (the `intelephense` ones).
+	fn settings_for_server(&self) -> Value {
+		let mut settings = self.lsp_settings.get("settings").cloned().unwrap_or(json!({}));
+		if self.inherit {
+			settings["intelephense"]["diagnostics"]["undefinedVariables"] = json!("on");
+		}
+		settings
+	}
+}
+
+/// One Intelephense process. Configuration requests are answered with its own settings.
+struct Server {
+	tx: Tx,
+	settings: Value,
+}
+
+impl Server {
+	fn send_bytes(&self, body: &[u8]) {
+		let _ = self.tx.send(Some(body.to_vec()));
+	}
+
+	fn send(&self, value: &Value) {
+		self.send_bytes(value.to_string().as_bytes());
+	}
+
+	fn close(&self) {
+		let _ = self.tx.send(None);
+	}
+
+	fn pick(&self, section: &str) -> Value {
+		let mut current = &self.settings;
+		for part in section.split('.').filter(|p| !p.is_empty()) {
+			match current.get(part) {
+				Some(next) => current = next,
+				None => return Value::Null,
+			}
+		}
+		current.clone()
+	}
+
+	fn answer_configuration(&self, message: &Value) {
+		let result: Vec<Value> = message["params"]["items"].as_array().into_iter().flatten().map(|item| self.pick(item["section"].as_str().unwrap_or(""))).collect();
+		self.send(&json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
+	}
+}
+
+fn spawn_server(config: &Config, settings: Value, args: &[String]) -> std::io::Result<(Server, tokio::process::ChildStdout, Child)> {
+	let mut command = Command::new(&config.intelephense);
+	command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+	if std::env::var_os("NODE_OPTIONS").is_none() {
+		command.env("NODE_OPTIONS", "--max-old-space-size=4096");
+	}
+	let mut child = command.spawn()?;
+	let mut stdin = child.stdin.take().expect("piped");
+	let stdout = child.stdout.take().expect("piped");
+	let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+	tokio::spawn(async move {
+		while let Some(Some(body)) = rx.recv().await {
+			if write_frame(&mut stdin, &body).await.is_err() {
+				break;
+			}
+		}
+	});
+	Ok((Server { tx, settings }, stdout, child))
+}
+
+#[derive(Default)]
+struct State {
+	open_docs: HashMap<String, String>,
+	/// uri -> number of publishes (so that a stale computation cannot overwrite a newer one)
+	pub_seq: HashMap<String, u64>,
+	/// repository roots whose readiness is being awaited
+	waiting: HashSet<String>,
+	diag_primary: HashMap<String, Vec<Value>>,
+	diag_secondary: HashMap<String, Vec<Value>>,
+	last_version: HashMap<String, Value>,
+}
+
+struct Shared {
+	config: Config,
+	primary: Server,
+	secondary: Option<Server>,
+	to_client: Tx,
+	client: Client,
+	state: Mutex<State>,
+	warned: AtomicBool,
+}
+
+type Sh = Arc<Shared>;
+
+fn path_of(uri: &str) -> Option<String> {
+	uri.starts_with("file://").then(|| uri_to_path(uri))
+}
+
+fn notify_client(sh: &Shared, value: &Value) {
+	let _ = sh.to_client.send(Some(value.to_string().into_bytes()));
+}
+
+/// A request to the daemon; None when it cannot be reached.
+async fn ask(sh: &Sh, method: &str, params: Value, seconds: u64) -> Option<Reply> {
+	match sh.client.call(method, params, Duration::from_secs(seconds)).await {
+		Ok(reply) => Some(reply),
+		Err(e) => {
+			if !sh.warned.swap(true, Ordering::SeqCst) {
+				eprintln!("php-include-lsp: the daemon is not available: {e}");
+			}
+			None
+		}
+	}
+}
+
+/// The primary's diagnostics plus the secondary's that the primary does not have (same range and code), with a label prefix.
+fn merged(sh: &Shared, st: &State, uri: &str) -> Vec<Value> {
+	let mut out = st.diag_primary.get(uri).cloned().unwrap_or_default();
+	let key = |d: &Value| (d.get("range").map(Value::to_string).unwrap_or_default(), d.get("code").map(Value::to_string).unwrap_or_default());
+	let seen: HashSet<(String, String)> = out.iter().map(key).collect();
+	let prefix = sh.config.secondary.as_ref().and_then(|s| s["labelPrefix"].as_str()).unwrap_or("[PHP 7.2] ").to_owned();
+	for d in st.diag_secondary.get(uri).into_iter().flatten() {
+		if seen.contains(&key(d)) {
+			continue;
+		}
+		let mut d = d.clone();
+		d["message"] = json!(format!("{prefix}{}", d["message"].as_str().unwrap_or("")));
+		out.push(d);
+	}
+	out
+}
+
+fn drop_p1008(diags: Vec<Value>) -> Vec<Value> {
+	diags.into_iter().filter(|d| d["code"].as_str() != Some("P1008")).collect()
+}
+
+fn send_diagnostics(sh: &Shared, uri: &str, version: Option<Value>, diags: Vec<Value>) {
+	let mut params = json!({"uri": uri, "diagnostics": diags});
+	if let Some(version) = version {
+		params["version"] = version;
+	}
+	notify_client(sh, &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params}));
+}
+
+/// Sort the "undefined variable" diagnostics (P1008) by the include flow, and add a hint listing the includers (the daemon does
+/// the work). Without a daemon they cannot be told apart, so they are dropped like "local".
+async fn refine(sh: &Sh, uri: &str, diags: Vec<Value>) -> Vec<Value> {
+	let Some(path) = path_of(uri) else { return diags };
+	let Some(reply) = ask(sh, "refine", json!({"path": path, "diagnostics": diags}), 60).await else { return drop_p1008(diags) };
+	if reply.provisional() {
+		if let Some(root) = reply.root() {
+			await_ready(sh, root.to_owned()); // provisional now; re-published when the daemon has built the index
+		}
+	}
+	reply.result["diagnostics"].as_array().cloned().unwrap_or_default()
+}
+
+/// Publish the diagnostics of `uri`. Called with the state locked (`st`).
+fn publish(sh: &Sh, st: &mut State, uri: &str) {
+	let diags = merged(sh, st, uri);
+	let version = st.last_version.get(uri).cloned();
+	if !sh.config.inherit {
+		send_diagnostics(sh, uri, version, diags);
+		return;
+	}
+	// The computation can take a while: do it in another task instead of holding the state, then publish (unless a newer
+	// publish has been started in the meantime).
+	let seq = st.pub_seq.entry(uri.to_owned()).or_insert(0);
+	*seq += 1;
+	let n = *seq;
+	let (sh, uri) = (Arc::clone(sh), uri.to_owned());
+	tokio::spawn(async move {
+		let refined = refine(&sh, &uri, diags).await;
+		let st = sh.state.lock().unwrap();
+		if st.pub_seq.get(&uri) == Some(&n) {
+			send_diagnostics(&sh, &uri, version, refined);
+		}
+	});
+}
+
+/// Wait in the background until the daemon has indexed the repository, then re-publish the open files' diagnostics.
+fn await_ready(sh: &Sh, root: String) {
+	if !sh.state.lock().unwrap().waiting.insert(root.clone()) {
+		return;
+	}
+	let sh = Arc::clone(sh);
+	tokio::spawn(async move {
+		loop {
+			match ask(&sh, "wait", json!({"root": root, "timeout": 60}), 90).await {
+				Some(reply) if !reply.result["ready"].as_bool().unwrap_or(false) => continue,
+				_ => break,
+			}
+		}
+		let mut st = sh.state.lock().unwrap();
+		st.waiting.remove(&root);
+		let docs: Vec<(String, String)> = st.open_docs.iter().map(|(u, p)| (u.clone(), p.clone())).collect();
+		for (uri, path) in docs {
+			if path.starts_with(&format!("{root}/")) && st.diag_primary.contains_key(&uri) {
+				publish(&sh, &mut st, &uri);
+			}
+		}
+	});
+}
+
+/// At `initialize`: have the daemon start indexing the workspace folders, before any file is opened.
+fn open_workspace(sh: &Sh, params: &Value) {
+	let mut folders: Vec<String> = params["workspaceFolders"].as_array().into_iter().flatten().filter_map(|f| path_of(f["uri"].as_str().unwrap_or(""))).collect();
+	folders.extend(params["rootUri"].as_str().and_then(path_of).or_else(|| params["rootPath"].as_str().map(str::to_owned)));
+	let mut seen = HashSet::new();
+	folders.retain(|f| !f.is_empty() && seen.insert(f.clone()));
+	let sh = Arc::clone(sh);
+	tokio::spawn(async move {
+		for folder in folders {
+			let roots: Vec<String> = ask(&sh, "open", json!({"folder": folder}), 30).await.and_then(|r| r.result["roots"].as_array().cloned()).unwrap_or_default().iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+			for root in roots {
+				await_ready(&sh, root);
+			}
+		}
+	});
+}
+
+fn location(path: &str, start: (u64, u64), end: (u64, u64)) -> Value {
+	json!({"uri": path_to_uri(Path::new(path)), "range": {"start": {"line": start.0, "character": start.1}, "end": {"line": end.0, "character": end.1}}})
+}
+
+/// findReferences at line 1, column 1 of a file returns the files that include it (the reverse index). Returns whether it took
+/// the request.
+fn self_includers_reply(sh: &Sh, message: &Value) -> bool {
+	let position = &message["params"]["position"];
+	if position["line"].as_u64() != Some(0) || position["character"].as_u64() != Some(0) {
+		return false;
+	}
+	let Some(path) = message["params"]["textDocument"]["uri"].as_str().and_then(path_of) else { return false };
+	if find_config(&path).is_none() {
+		return false;
+	}
+	let (sh, message) = (Arc::clone(sh), message.clone());
+	tokio::spawn(async move {
+		let ready = ask(&sh, "wait", json!({"path": path, "timeout": 120}), 130).await.is_some_and(|r| r.result["ready"].as_bool().unwrap_or(false));
+		let refs: Vec<Value> = if ready { ask(&sh, "includers", json!({"path": path}), 30).await.and_then(|r| r.result["includers"].as_array().cloned()).unwrap_or_default() } else { Vec::new() };
+		// An LSP location has no label: return the sure includers (exact / candidate); the fuzzy ones (dynamic includes) only
+		// when there is nothing else. The hint diagnostic on line 1 always tells them apart.
+		let sure: Vec<&Value> = refs.iter().filter(|x| x["label"].as_str() != Some("fuzzy")).collect();
+		let chosen: Vec<&Value> = if sure.is_empty() { refs.iter().collect() } else { sure };
+		let locations: Vec<Value> = chosen
+			.iter()
+			.map(|x| {
+				let (line, col, end) = (x["line"].as_u64().unwrap_or(0), x["col"].as_u64().unwrap_or(0), x["end"].as_u64().unwrap_or(0));
+				location(x["src"].as_str().unwrap_or(""), (line, col), (line, end))
+			})
+			.collect();
+		if locations.is_empty() {
+			sh.primary.send(&message); // no includers: fall back to the normal reference search
+		} else {
+			notify_client(&sh, &json!({"jsonrpc": "2.0", "id": message["id"], "result": locations}));
+		}
+	});
+	true
+}
+
+/// Reflect opened, changed and saved files in the reverse index.
+fn track_document(sh: &Sh, method: &str, params: &Value) {
+	let Some(uri) = params["textDocument"]["uri"].as_str() else { return };
+	if method == "textDocument/didClose" {
+		sh.state.lock().unwrap().open_docs.remove(uri);
+		return;
+	}
+	let Some(path) = path_of(uri) else { return };
+	if method == "textDocument/didOpen" {
+		sh.state.lock().unwrap().open_docs.insert(uri.to_owned(), path.clone());
+	}
+	let sh = Arc::clone(sh);
+	tokio::spawn(async move {
+		ask(&sh, "track", json!({"path": path}), 30).await;
+	});
+}
+
+/// When the cursor is on an include/require expression (`ROOT_PATH . 'x.php'` and so on), resolve it with the mapping file and
+/// answer. Returns whether it answered.
+fn self_include_definition(sh: &Sh, message: &Value) -> bool {
+	let params = &message["params"];
+	let Some(path) = params["textDocument"]["uri"].as_str().and_then(path_of) else { return false };
+	let (Some(line), Some(character)) = (params["position"]["line"].as_u64(), params["position"]["character"].as_u64()) else { return false };
+	let Ok(bytes) = std::fs::read(&path) else { return false };
+	let text = String::from_utf8_lossy(&bytes);
+	let Some(source) = text.split('\n').nth(line as usize) else { return false };
+	let targets = include_paths(&path, source.trim_end_matches('\r'), character as usize, None);
+	if targets.is_empty() {
+		return false;
+	}
+	let locations: Vec<Value> = targets.iter().map(|t| location(t, (0, 0), (0, 0))).collect();
+	notify_client(sh, &json!({"jsonrpc": "2.0", "id": message["id"], "result": locations}));
+	true
+}
+
+/// One message from the client.
+fn route(sh: &Sh, body: Vec<u8>) {
+	let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+		sh.primary.send_bytes(&body);
+		return;
+	};
+	let method = message["method"].as_str().unwrap_or("").to_owned();
+	let has_id = message.get("id").is_some();
+	let both = |body: &[u8]| {
+		sh.primary.send_bytes(body);
+		if let Some(secondary) = &sh.secondary {
+			secondary.send_bytes(body);
+		}
+	};
+	if method == "initialize" {
+		sh.primary.send_bytes(&body);
+		if sh.config.inherit {
+			open_workspace(sh, &message["params"]);
+		}
+		if let (Some(secondary), Some(settings)) = (&sh.secondary, &sh.config.secondary) {
+			let mut copy = message.clone();
+			let mut options = copy["params"].get("initializationOptions").filter(|o| !o.is_null()).cloned().unwrap_or(json!({}));
+			if let Some(storage) = options["storagePath"].as_str().filter(|s| !s.is_empty()) {
+				options["storagePath"] = json!(format!("{storage}{}", settings["storageSuffix"].as_str().unwrap_or("-php72")));
+			}
+			copy["params"]["initializationOptions"] = options;
+			secondary.send(&copy);
+		}
+	} else if method == "textDocument/definition" && has_id && self_include_definition(sh, &message) {
+		// on an include statement: resolved with the mapping file and answered here
+	} else if method == "textDocument/references" && has_id && sh.config.inherit && self_includers_reply(sh, &message) {
+		// line 1, column 1 of a file: answered with the includers
+	} else if method == "shutdown" {
+		both(&body);
+	} else if !method.is_empty() && !has_id {
+		if sh.config.inherit && matches!(method.as_str(), "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" | "textDocument/didClose") {
+			track_document(sh, &method, &message["params"]);
+		}
+		// Notifications: everything except pushed configuration and cancellation goes to both
+		if matches!(method.as_str(), "workspace/didChangeConfiguration" | "$/cancelRequest") {
+			sh.primary.send_bytes(&body);
+		} else {
+			both(&body);
+		}
+	} else {
+		sh.primary.send_bytes(&body); // requests, and replies to the server's requests, go to the primary only
+	}
+}
+
+pub async fn run(args: Vec<String>) -> i32 {
+	let config = Config::load();
+	let (primary, primary_out, mut primary_child) = match spawn_server(&config, config.settings_for_server(), &args) {
+		Ok(spawned) => spawned,
+		Err(e) => {
+			eprintln!("php-include-lsp: cannot start {}: {e}", config.intelephense);
+			return 1;
+		}
+	};
+	let mut secondary_parts = None;
+	if let Some(settings) = &config.secondary {
+		let mut second = config.settings_for_server();
+		second["intelephense"]["environment"]["phpVersion"] = json!(settings["phpVersion"].as_str().unwrap_or("7.2.0"));
+		match spawn_server(&config, second, &args) {
+			Ok(spawned) => secondary_parts = Some(spawned),
+			Err(e) => eprintln!("php-include-lsp: cannot start the secondary: {e}"),
+		}
+	}
+	let (secondary, secondary_out, mut secondary_child) = match secondary_parts {
+		Some((server, out, child)) => (Some(server), Some(out), Some(child)),
+		None => (None, None, None),
+	};
+
+	// Everything for the client goes through one task, in order.
+	let (to_client, mut client_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+	tokio::spawn(async move {
+		let mut out = tokio::io::stdout();
+		while let Some(Some(body)) = client_rx.recv().await {
+			if write_frame(&mut out, &body).await.is_err() {
+				break;
+			}
+		}
+	});
+
+	let inherit = config.inherit;
+	let sh: Sh = Arc::new(Shared { config, primary, secondary, to_client, client: Client::new(Client::default_binary()), state: Mutex::default(), warned: AtomicBool::new(false) });
+
+	// client -> servers
+	let routing = Arc::clone(&sh);
+	tokio::spawn(async move {
+		let mut stdin = BufReader::new(tokio::io::stdin());
+		while let Ok(Some(body)) = read_frame(&mut stdin).await {
+			route(&routing, body);
+		}
+		routing.primary.close();
+		if let Some(secondary) = &routing.secondary {
+			secondary.close();
+		}
+	});
+
+	// Keep the daemon from exiting as idle while this proxy is alive.
+	if inherit {
+		let heartbeat = Arc::clone(&sh);
+		tokio::spawn(async move {
+			loop {
+				tokio::time::sleep(Duration::from_secs(300)).await;
+				ask(&heartbeat, "ping", json!({}), 10).await;
+			}
+		});
+	}
+
+	// secondary -> (diagnostics only)
+	if let Some(secondary_out) = secondary_out {
+		let reading = Arc::clone(&sh);
+		tokio::spawn(async move {
+			let mut out = BufReader::new(secondary_out);
+			let secondary = reading.secondary.as_ref().expect("the secondary exists");
+			while let Ok(Some(body)) = read_frame(&mut out).await {
+				let Ok(message) = serde_json::from_slice::<Value>(&body) else { continue };
+				let method = message["method"].as_str().unwrap_or("");
+				if method == "workspace/configuration" && message.get("id").is_some() {
+					secondary.answer_configuration(&message);
+				} else if method == "textDocument/publishDiagnostics" {
+					let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
+					let mut st = reading.state.lock().unwrap();
+					st.diag_secondary.insert(uri.clone(), message["params"]["diagnostics"].as_array().cloned().unwrap_or_default());
+					if st.diag_primary.contains_key(&uri) {
+						publish(&reading, &mut st, &uri); // wait for the primary's diagnostics so that duplicates do not flash
+					}
+				} else if !method.is_empty() && message.get("id").is_some() {
+					// accept the secondary's requests (progress creation, capability registration, ...) without doing anything
+					secondary.send(&json!({"jsonrpc": "2.0", "id": message["id"], "result": null}));
+				}
+				// the secondary's responses and progress notifications are dropped
+			}
+		});
+	}
+
+	// primary -> client
+	let mut out = BufReader::new(primary_out);
+	while let Ok(Some(body)) = read_frame(&mut out).await {
+		let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+			let _ = sh.to_client.send(Some(body));
+			continue;
+		};
+		let method = message["method"].as_str().unwrap_or("");
+		if method == "workspace/configuration" && message.get("id").is_some() {
+			sh.primary.answer_configuration(&message);
+			continue;
+		}
+		if method == "textDocument/publishDiagnostics" {
+			let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
+			let mut st = sh.state.lock().unwrap();
+			st.diag_primary.insert(uri.clone(), message["params"]["diagnostics"].as_array().cloned().unwrap_or_default());
+			if let Some(version) = message["params"].get("version") {
+				st.last_version.insert(uri.clone(), version.clone());
+			}
+			publish(&sh, &mut st, &uri);
+			continue;
+		}
+		let _ = sh.to_client.send(Some(body));
+	}
+	let code = primary_child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
+	if let Some(child) = secondary_child.as_mut() {
+		let _ = child.start_kill();
+	}
+	// let the writer task flush what is left
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	code
+}

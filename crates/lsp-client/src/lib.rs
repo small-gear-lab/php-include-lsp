@@ -12,10 +12,10 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{
-	io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+	io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 	process::{Child, ChildStdin, ChildStdout, Command},
 	sync::{Mutex, Notify, oneshot},
 };
@@ -76,16 +76,15 @@ pub fn uri_to_path(uri: &str) -> String {
 	String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn write_message(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<()> {
-	let body = serde_json::to_vec(message)?;
-	let mut guard = stdin.lock().await;
-	guard.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
-	guard.write_all(&body).await?;
-	guard.flush().await?;
-	Ok(())
+/// Write one LSP message: the `Content-Length` header and the body.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
+	writer.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
+	writer.write_all(body).await?;
+	writer.flush().await
 }
 
-async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>> {
+/// Read the body of one LSP message; `None` at the end of the stream (or when the header has no length).
+pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
 	let mut length: Option<usize> = None;
 	loop {
 		let mut line = String::new();
@@ -100,10 +99,24 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Valu
 			length = value.trim().parse().ok();
 		}
 	}
-	let length = length.ok_or_else(|| anyhow!("Content-Length のないメッセージ"))?;
+	let Some(length) = length else { return Ok(None) };
 	let mut body = vec![0u8; length];
 	reader.read_exact(&mut body).await?;
-	Ok(Some(serde_json::from_slice(&body)?))
+	Ok(Some(body))
+}
+
+async fn write_message(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<()> {
+	let body = serde_json::to_vec(message)?;
+	let mut guard = stdin.lock().await;
+	write_frame(&mut *guard, &body).await?;
+	Ok(())
+}
+
+async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>> {
+	match read_frame(reader).await? {
+		Some(body) => Ok(Some(serde_json::from_slice(&body)?)),
+		None => Ok(None),
+	}
 }
 
 async fn read_loop(mut reader: BufReader<ChildStdout>, stdin: Arc<Mutex<ChildStdin>>, shared: Arc<Shared>) {
