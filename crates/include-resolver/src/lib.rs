@@ -307,7 +307,7 @@ enum Parsed {
 	Unresolved,
 }
 
-fn part_at(line: &str, pos: usize) -> Option<Captures<'_>> {
+fn part_at(line: &str, pos: usize) -> Option<Captures<'_, str>> {
 	let caps = PART.captures_from_pos(line, pos).ok().flatten()?;
 	(caps.get(0)?.start() == pos).then_some(caps)
 }
