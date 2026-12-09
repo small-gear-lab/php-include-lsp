@@ -1,0 +1,15 @@
+title = "php-include-lsp"
+
+[extend]
+useDefault = true
+
+# Build output (target/) and the Python libraries of the reference (lib/) are git-ignored and never published. Keep this list in
+# step with `excludes` in scripts/check-publishable.sh. Single findings that were checked and are fine go in .gitleaksignore,
+# not here.
+[allowlist]
+description = "git's own files, the build output and the Python libraries of the reference"
+paths = [
+  '''(^|/)\.git/''',
+  '''^target/''',
+  '''^lib/''',
+]

@@ -357,6 +357,15 @@ test/index_parity.py  ROOT    > py.txt;  target/release/index_probe ROOT     > r
 
 `index_probe` takes `PROBE_THREADS` (the number of threads of the parse, 0 for one per CPU) and `PROBE_PARSE_ONLY`.
 
+### Before anything is published
+
+Run `scripts/check-publishable.sh` (it needs `gitleaks` and `ripgrep`). It scans the tree and the whole history with gitleaks
+(`.gitleaks.toml`; findings that were looked at and are fine go in `.gitleaksignore`), looks for the home directory of whoever runs it
+and for private key blocks, checks that every commit's author and committer address is a GitHub noreply address, and looks for the
+strings listed in a local file that is kept out of the repository (`$SGL_CHECK_PATTERNS`, or `~/.config/sgl-check-publishable.patterns`;
+`scripts/check-publishable.patterns.example` shows the format). It prints only the file and the line of a match, never the text. Put
+there the names of whatever repository the tools were developed against: nothing of it belongs in this tree or in its history.
+
 ## Tests
 
 ```sh
