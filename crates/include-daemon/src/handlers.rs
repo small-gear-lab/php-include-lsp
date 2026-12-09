@@ -128,7 +128,6 @@ impl Daemon {
 
 	fn handle(&self, method: &str, p: &Value) -> Reply {
 		let text = |key: &str| p.get(key).and_then(Value::as_str);
-		let number = |key: &str| p.get(key).and_then(Value::as_u64);
 		match method {
 			"ping" => {
 				let repos: Vec<Value> = self
@@ -166,26 +165,7 @@ impl Daemon {
 		};
 		let repo = self.repo_for(&path);
 		if method == "refine" {
-			// works before the index is ready, and without a mapping file
-			let diagnostics: Vec<Value> = p
-				.get("diagnostics")
-				.and_then(Value::as_array)
-				.cloned()
-				.unwrap_or_default();
-			let hint = p.get("hint").and_then(Value::as_bool).unwrap_or(true);
-			return Ok(match &repo {
-				Some(repo) => {
-					let index = repo.index.read().unwrap();
-					(
-						json!({"diagnostics": refine::refine(Some(&index), repo.is_ready(), &path, &diagnostics, hint)}),
-						Some(repo.meta()),
-					)
-				}
-				None => (
-					json!({"diagnostics": refine::refine(None, false, &path, &diagnostics, hint)}),
-					Some(json!({"root": null, "state": "no_mapping_file", "provisional": false})),
-				),
-			});
+			return Ok(Self::refine_reply(p, repo.as_deref(), &path));
 		}
 		let Some(repo) = repo else {
 			return fail(
@@ -209,45 +189,85 @@ impl Daemon {
 			}
 			return Ok((json!({}), Some(repo.meta())));
 		}
-		repo.ensure_scanned(&path); // while the index is being built: this file's own edges are there at once
+		Self::lookup(method, p, &repo, &path)
+	}
+
+	/// The answer to `refine`: it works before the index is ready, and without a mapping file.
+	fn refine_reply(p: &Value, repo: Option<&Repo>, path: &str) -> (Value, Option<Value>) {
+		let diagnostics: Vec<Value> = p
+			.get("diagnostics")
+			.and_then(Value::as_array)
+			.cloned()
+			.unwrap_or_default();
+		let hint = p.get("hint").and_then(Value::as_bool).unwrap_or(true);
+		repo.map_or_else(
+			|| {
+				(
+					json!({"diagnostics": refine::refine(None, false, path, &diagnostics, hint)}),
+					Some(json!({"root": null, "state": "no_mapping_file", "provisional": false})),
+				)
+			},
+			|repo| {
+				let index = repo.index.read().unwrap();
+				(
+					json!({"diagnostics": refine::refine(Some(&index), repo.is_ready(), path, &diagnostics, hint)}),
+					Some(repo.meta()),
+				)
+			},
+		)
+	}
+
+	/// The lookups in the index of a repository: the includers of a file, what an include points to, where a variable
+	/// comes from, the include tree.
+	fn lookup(method: &str, p: &Value, repo: &Repo, path: &str) -> Reply {
+		let text = |key: &str| p.get(key).and_then(Value::as_str);
+		let number = |key: &str| p.get(key).and_then(Value::as_u64);
+		repo.ensure_scanned(path); // while the index is being built: this file's own edges are there at once
 		let index = repo.index.read().unwrap();
 		let result = match method {
 			"includers" => {
-				json!({"includers": index.includers_of(&path).iter().map(|r| json!({"src": r.src, "line": r.inc.line, "col": r.inc.col, "end": r.inc.end, "label": r.label.as_str(), "scope": r.inc.scope})).collect::<Vec<_>>()})
+				json!({"includers": index.includers_of(path).iter().map(|r| json!({"src": r.src, "line": r.inc.line, "col": r.inc.col, "end": r.inc.end, "label": r.label.as_str(), "scope": r.inc.scope})).collect::<Vec<_>>()})
 			}
 			"classify" | "variable_origin" => {
-				let line = number("line").ok_or_else(|| Failure {
+				let line = to_usize(number("line").ok_or_else(|| Failure {
 					code: "bad_request",
 					message: "line is required".into(),
-				})? as usize;
+				})?);
 				let name = text("name").ok_or_else(|| Failure {
 					code: "bad_request",
 					message: "name is required".into(),
 				})?;
 				let flow = if method == "classify" {
-					index.classify(&path, line, name)
+					index.classify(path, line, name)
 				} else {
-					index.origin(&path, line, name)
+					index.origin(path, line, name)
 				};
 				let (kind, info) = flow_json(&flow);
 				json!({"kind": kind, "info": info})
 			}
 			"resolve_include" => {
-				let line = number("line").ok_or_else(|| Failure {
+				let line = to_usize(number("line").ok_or_else(|| Failure {
 					code: "bad_request",
 					message: "line is required".into(),
-				})? as usize;
-				json!({"includes": index.resolve(&path, line).iter().map(|r| json!({"col": r.col, "scope": r.scope, "known": r.known, "vague": r.vague, "targets": r.targets.iter().map(|(f, l)| json!({"file": f, "label": l.as_str()})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+				})?);
+				json!({"includes": index.resolve(path, line).iter().map(|r| json!({"col": r.col, "scope": r.scope, "known": r.known, "vague": r.vague, "targets": r.targets.iter().map(|(f, l)| json!({"file": f, "label": l.as_str()})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 			}
 			"include_tree" => {
-				let depth = number("depth").unwrap_or(2) as usize;
-				let (down, up) = index.tree(&path, depth, 30, 300);
+				let depth = to_usize(number("depth").unwrap_or(2));
+				let (down, up) = index.tree(path, depth, 30, 300);
 				json!({"tree": {"includes": node_json(&down), "included_by": node_json(&up)}})
 			}
 			other => return fail("unknown_method", format!("unknown method {other}")),
 		};
-		Ok((result, Some(repo.meta())))
+		let meta = repo.meta();
+		drop(index);
+		Ok((result, Some(meta)))
 	}
+}
+
+/// A number of a request as an index (the largest index when it does not fit: only on a 32-bit target).
+fn to_usize(n: u64) -> usize {
+	usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 fn flow_json(flow: &Flow) -> (&'static str, Value) {
@@ -265,5 +285,5 @@ fn flow_json(flow: &Flow) -> (&'static str, Value) {
 }
 
 fn node_json(node: &Node) -> Value {
-	json!({"file": node.file, "label": node.label.map(|l| l.as_str()), "line": node.line, "more": node.more, "children": node.children.iter().map(node_json).collect::<Vec<_>>()})
+	json!({"file": node.file, "label": node.label.map(include_resolver::Label::as_str), "line": node.line, "more": node.more, "children": node.children.iter().map(node_json).collect::<Vec<_>>()})
 }

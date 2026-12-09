@@ -57,11 +57,12 @@ pub enum Label {
 }
 
 impl Label {
-	pub fn as_str(self) -> &'static str {
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
 		match self {
-			Label::Exact => "exact",
-			Label::Candidate => "candidate",
-			Label::Fuzzy => "fuzzy",
+			Self::Exact => "exact",
+			Self::Candidate => "candidate",
+			Self::Fuzzy => "fuzzy",
 		}
 	}
 }
@@ -77,16 +78,15 @@ pub struct Statement {
 
 // ---- os.path ----
 
+#[must_use]
 pub fn normpath(path: &str) -> String {
 	if path.is_empty() {
 		return ".".to_owned();
 	}
 	let initial = if path.starts_with("//") && !path.starts_with("///") {
 		2
-	} else if path.starts_with('/') {
-		1
 	} else {
-		0
+		usize::from(path.starts_with('/'))
 	};
 	let mut comps: Vec<&str> = Vec::new();
 	for comp in path.split('/') {
@@ -172,6 +172,7 @@ fn is_abs(path: &str) -> bool {
 // ---- mapping file ----
 
 /// Walk up from `file_path` to find the mapping file. Returns (repository root, parsed JSON), or None.
+#[must_use]
 pub fn find_config(file_path: &str) -> Option<(String, Value)> {
 	let mut dir = dirname(&abspath(file_path));
 	loop {
@@ -258,6 +259,7 @@ pub fn wrappers_of(cfg: &Value) -> Vec<Wrapper> {
 
 impl Mapping {
 	/// The mapping for `file_path`. Empty (no root) when there is no mapping file.
+	#[must_use]
 	pub fn for_file(file_path: &str) -> Self {
 		match find_config(file_path) {
 			Some((root, cfg)) => Self {
@@ -305,7 +307,7 @@ enum Parsed {
 	Unresolved,
 }
 
-fn part_at<'t>(line: &'t str, pos: usize) -> Option<Captures<'t>> {
+fn part_at(line: &str, pos: usize) -> Option<Captures<'_>> {
 	let caps = PART.captures_from_pos(line, pos).ok().flatten()?;
 	(caps.get(0)?.start() == pos).then_some(caps)
 }
@@ -394,6 +396,7 @@ fn bases(file_path: &str, path: &str, root: Option<&str>) -> Vec<String> {
 	out
 }
 
+#[must_use]
 pub fn glob_files(pattern: &str) -> Vec<String> {
 	let options = glob::MatchOptions {
 		case_sensitive: true,
@@ -456,26 +459,28 @@ fn targets(
 }
 
 /// Absolute paths of the existing files the include statement at `col` (0-based, in characters) of `line` points to
-/// (empty if it cannot be resolved). A variable in the expression becomes `*` and matching files are listed
-/// (empty if there are more than MAX_CANDIDATES). Literal relative paths resolve even without a mapping file.
+/// (empty if it cannot be resolved).
+///
+/// A variable in the expression becomes `*` and matching files are listed (empty if there are more than
+/// `MAX_CANDIDATES`). Literal relative paths resolve even without a mapping file.
+#[must_use]
 pub fn include_paths(
 	file_path: &str,
 	line: &str,
 	col: usize,
 	mapping: Option<&Mapping>,
 ) -> Vec<String> {
-	let owned;
-	let mapping = match mapping {
-		Some(m) => m,
-		None => {
-			owned = Mapping::for_file(file_path);
-			&owned
-		}
-	};
+	mapping.map_or_else(
+		|| include_paths_with(file_path, line, col, &Mapping::for_file(file_path)),
+		|mapping| include_paths_with(file_path, line, col, mapping),
+	)
+}
+
+fn include_paths_with(file_path: &str, line: &str, col: usize, mapping: &Mapping) -> Vec<String> {
 	for m in STMT.find_iter(line).filter_map(Result::ok) {
 		match parse(line, m.end(), mapping, file_path) {
 			Parsed::Unresolved => return Vec::new(),
-			Parsed::Unreadable => continue,
+			Parsed::Unreadable => {}
 			Parsed::Expr(end, path, dynamic) => {
 				// only when the cursor is inside this statement (from the keyword to the end of the expression)
 				if !(char_index(line, m.start()) <= col && col <= char_index(line, end)) {
@@ -499,17 +504,14 @@ pub fn scan_line(file_path: &str, line: &str, mapping: &Mapping) -> Vec<Statemen
 	let mut out = Vec::new();
 	for m in STMT.find_iter(line).filter_map(Result::ok) {
 		let (start, stmt_end) = (char_index(line, m.start()), char_index(line, m.end()));
-		let (end_byte, path, dynamic) = match parse(line, m.end(), mapping, file_path) {
-			Parsed::Expr(end, path, dynamic) => (end, path, dynamic),
-			_ => {
-				out.push(Statement {
-					start,
-					end: stmt_end,
-					exact: vec![],
-					patterns: vec![],
-				});
-				continue;
-			}
+		let Parsed::Expr(end_byte, path, dynamic) = parse(line, m.end(), mapping, file_path) else {
+			out.push(Statement {
+				start,
+				end: stmt_end,
+				exact: vec![],
+				patterns: vec![],
+			});
+			continue;
 		};
 		let end = char_index(line, end_byte);
 		let mut alts: Vec<(String, String)> = Vec::new();
@@ -676,8 +678,14 @@ mod tests {
 			assert_eq!(
 				(got_exact, got_patterns),
 				(
-					exact.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-					patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+					exact
+						.iter()
+						.map(std::string::ToString::to_string)
+						.collect::<Vec<_>>(),
+					patterns
+						.iter()
+						.map(std::string::ToString::to_string)
+						.collect::<Vec<_>>()
 				),
 				"{line}"
 			);

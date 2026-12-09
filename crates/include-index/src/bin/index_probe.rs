@@ -5,7 +5,7 @@ use include_index::{Flow, Index, Node};
 use include_resolver::Label;
 use std::time::{Duration, Instant};
 
-fn label(l: Label) -> &'static str {
+const fn label(l: Label) -> &'static str {
 	l.as_str()
 }
 
@@ -27,7 +27,7 @@ fn walk(node: &Node, which: &str, depth: usize, path: &str) {
 		"T|{path}|{which}|{depth}|{}|{}|{}|{}",
 		node.file,
 		node.label.map_or("-", label),
-		node.line.map_or("-".to_owned(), |l| l.to_string()),
+		node.line.map_or_else(|| "-".to_owned(), |l| l.to_string()),
 		node.more
 	);
 	for child in &node.children {

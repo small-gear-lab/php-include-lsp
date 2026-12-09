@@ -7,13 +7,13 @@
 use std::{cell::RefCell, collections::HashMap, sync::LazyLock};
 
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 static LANGUAGE: LazyLock<Language> = LazyLock::new(|| tree_sitter_php::LANGUAGE_PHP.into());
 static QUERY: LazyLock<Query> = LazyLock::new(|| {
 	Query::new(
 		&LANGUAGE,
-		r#"
+		r"
 [(function_definition) (method_declaration) (anonymous_function) (arrow_function)] @func
 (assignment_expression left: (_) @assign)
 (augmented_assignment_expression left: (_) @assign)
@@ -24,7 +24,7 @@ static QUERY: LazyLock<Query> = LazyLock::new(|| {
 (catch_clause name: (variable_name) @catch)
 (arguments (argument (variable_name) @argvar))
 [(include_expression) (include_once_expression) (require_expression) (require_once_expression)] @include
-"#,
+",
 	)
 	.expect("the query is valid")
 });
@@ -64,6 +64,7 @@ pub struct Parsed {
 }
 
 /// The id of the innermost function scope containing `line` (0 if none).
+#[must_use]
 pub fn scope_at(scopes: &[(u32, usize, usize)], line: usize) -> u32 {
 	let mut best: Option<(u32, usize)> = None;
 	for &(id, start, end) in scopes {
@@ -87,7 +88,7 @@ fn base_var(mut node: Node) -> Option<Node> {
 	(node.kind() == "variable_name").then_some(node)
 }
 
-/// Every variable_name in the subtree (destructuring targets, foreach targets).
+/// Every `variable_name` in the subtree (destructuring targets, foreach targets).
 fn all_vars(node: Node) -> Vec<Node> {
 	let mut out = Vec::new();
 	let mut stack = vec![node];
@@ -114,13 +115,8 @@ enum Kind {
 	Include,
 }
 
-pub fn parse(data: &[u8]) -> Parsed {
-	let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(data, None)) else {
-		return Parsed::default();
-	};
-	let mut result = Parsed::default();
-
-	// events sorted by position; a function comes before anything that starts at the same byte
+/// The nodes the query found, as events sorted by position; a function comes before anything that starts at the same byte.
+fn collect_events<'t>(tree: &'t Tree, data: &[u8]) -> Vec<(usize, u8, Kind, Node<'t>)> {
 	let mut events: Vec<(usize, u8, Kind, Node)> = Vec::new();
 	let mut cursor = QueryCursor::new();
 	let mut captures = cursor.captures(&QUERY, tree.root_node(), data);
@@ -153,23 +149,97 @@ pub fn parse(data: &[u8]) -> Parsed {
 		}
 	}
 	events.sort_by_key(|e| (e.0, e.1)); // stable, like Python's sort
+	events
+}
 
-	let define = |node: Node, scope: u32, result: &mut Parsed| {
-		let name = variable_name(node, data);
-		if SUPER.contains(&name.as_str()) {
-			return;
+/// Define the variable `node` names in `scope`; the first line it is seen on is kept.
+fn define(data: &[u8], node: Node, scope: u32, result: &mut Parsed) {
+	let name = variable_name(node, data);
+	if SUPER.contains(&name.as_str()) {
+		return;
+	}
+	let row = node.start_position().row;
+	let slot = result.defs.entry((scope, name)).or_insert(row);
+	if row < *slot {
+		*slot = row;
+	}
+}
+
+/// A function opens the scope `id`: its parameters and the variables of a `use` clause belong to it (`use (&$x)` can also create
+/// `$x` in the enclosing scope).
+fn open_function(data: &[u8], node: Node, enclosing: u32, id: u32, result: &mut Parsed) {
+	result
+		.scopes
+		.push((id, node.start_position().row, node.end_position().row));
+	if let Some(params) = node.child_by_field_name("parameters") {
+		let mut c = params.walk();
+		for p in params.named_children(&mut c) {
+			if PARAMS.contains(&p.kind())
+				&& let Some(v) = p.child_by_field_name("name")
+			{
+				define(data, v, id, result);
+			}
 		}
-		let row = node.start_position().row;
-		let slot = result.defs.entry((scope, name)).or_insert(row);
-		if row < *slot {
-			*slot = row;
+	}
+	let mut c = node.walk();
+	for child in node.children(&mut c) {
+		if child.kind() == "anonymous_function_use_clause" {
+			let mut c2 = child.walk();
+			for item in child.children(&mut c2) {
+				let by_ref = item.kind() == "by_ref";
+				for v in all_vars(item) {
+					define(data, v, id, result);
+					if by_ref {
+						define(data, v, enclosing, result);
+					}
+				}
+			}
 		}
+	}
+}
+
+/// The variables a `foreach` assigns: what comes after `as`, up to the closing parenthesis.
+fn define_foreach(data: &[u8], node: Node, scope: u32, result: &mut Parsed) {
+	let mut after = false;
+	let mut c = node.walk();
+	for child in node.children(&mut c) {
+		if child.kind() == "as" {
+			after = true;
+		} else if child.kind() == ")" {
+			break;
+		} else if after {
+			for v in all_vars(child) {
+				define(data, v, scope, result);
+			}
+		}
+	}
+}
+
+/// Whether the variable is an argument of `isset`, `empty` or `unset`: those do not define it.
+fn is_probe_argument(node: Node, data: &[u8]) -> bool {
+	let call = node
+		.parent()
+		.and_then(|p| p.parent())
+		.and_then(|p| p.parent());
+	let function = call
+		.filter(|c| c.kind() == "function_call_expression")
+		.and_then(|c| c.child_by_field_name("function"));
+	function.is_some_and(|f| {
+		let text = data[f.start_byte()..f.end_byte()].to_ascii_lowercase();
+		matches!(text.as_slice(), b"isset" | b"empty" | b"unset")
+	})
+}
+
+#[must_use]
+pub fn parse(data: &[u8]) -> Parsed {
+	let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(data, None)) else {
+		return Parsed::default();
 	};
-
+	let mut result = Parsed::default();
 	let mut stack: Vec<(usize, u32)> = Vec::new(); // (end byte, scope id) of the functions that contain the current position
 	let mut next_id = 0u32;
 	let mut lines: Option<Vec<&[u8]>> = None;
-	for (start, _, kind, node) in events {
+	for (start, _, kind, node) in collect_events(&tree, data) {
 		while stack.last().is_some_and(|&(end, _)| end <= start) {
 			stack.pop();
 		}
@@ -177,85 +247,33 @@ pub fn parse(data: &[u8]) -> Parsed {
 		match kind {
 			Kind::Func => {
 				next_id += 1;
-				result
-					.scopes
-					.push((next_id, node.start_position().row, node.end_position().row));
-				if let Some(params) = node.child_by_field_name("parameters") {
-					let mut c = params.walk();
-					for p in params.named_children(&mut c) {
-						if PARAMS.contains(&p.kind()) {
-							if let Some(v) = p.child_by_field_name("name") {
-								define(v, next_id, &mut result);
-							}
-						}
-					}
-				}
-				let mut c = node.walk();
-				for child in node.children(&mut c) {
-					if child.kind() == "anonymous_function_use_clause" {
-						let mut c2 = child.walk();
-						for item in child.children(&mut c2) {
-							let by_ref = item.kind() == "by_ref";
-							for v in all_vars(item) {
-								define(v, next_id, &mut result);
-								if by_ref {
-									define(v, scope, &mut result); // `use (&$x)` can create $x in the enclosing scope
-								}
-							}
-						}
-					}
-				}
+				open_function(data, node, scope, next_id, &mut result);
 				stack.push((node.end_byte(), next_id));
 			}
 			Kind::Assign => {
 				if matches!(node.kind(), "list_literal" | "array_creation_expression") {
 					for v in all_vars(node) {
-						define(v, scope, &mut result);
+						define(data, v, scope, &mut result);
 					}
 				} else if let Some(v) = base_var(node) {
-					define(v, scope, &mut result);
+					define(data, v, scope, &mut result);
 				}
 			}
-			Kind::Foreach => {
-				let mut after = false;
-				let mut c = node.walk();
-				for child in node.children(&mut c) {
-					if child.kind() == "as" {
-						after = true;
-					} else if child.kind() == ")" {
-						break;
-					} else if after {
-						for v in all_vars(child) {
-							define(v, scope, &mut result);
-						}
-					}
-				}
-			}
+			Kind::Foreach => define_foreach(data, node, scope, &mut result),
 			Kind::Global => {
 				let mut c = node.walk();
 				for child in node.children(&mut c) {
 					if child.kind() == "variable_name" {
-						define(child, scope, &mut result);
+						define(data, child, scope, &mut result);
 					}
 				}
 			}
 			Kind::ArgVar => {
-				let call = node
-					.parent()
-					.and_then(|p| p.parent())
-					.and_then(|p| p.parent());
-				let function = call
-					.filter(|c| c.kind() == "function_call_expression")
-					.and_then(|c| c.child_by_field_name("function"));
-				let skip = function.is_some_and(|f| {
-					let text = data[f.start_byte()..f.end_byte()].to_ascii_lowercase();
-					matches!(text.as_slice(), b"isset" | b"empty" | b"unset")
-				});
-				if !skip {
-					define(node, scope, &mut result); // a variable passed directly to a call may be defined by reference
+				if !is_probe_argument(node, data) {
+					define(data, node, scope, &mut result); // a variable passed directly to a call may be defined by reference
 				}
 			}
-			Kind::Static | Kind::Catch => define(node, scope, &mut result),
+			Kind::Static | Kind::Catch => define(data, node, scope, &mut result),
 			Kind::Include => {
 				let lines = lines.get_or_insert_with(|| data.split(|&b| b == b'\n').collect());
 				let (row, col) = (node.start_position().row, node.start_position().column);

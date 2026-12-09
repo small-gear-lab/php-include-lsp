@@ -54,10 +54,10 @@ struct Config {
 fn config_dir() -> PathBuf {
 	std::env::var_os("CLAUDE_PLUGIN_ROOT")
 		.filter(|v| !v.is_empty())
-		.map(PathBuf::from)
-		.unwrap_or_else(|| {
-			PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/php-include-lsp")
-		})
+		.map_or_else(
+			|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/php-include-lsp"),
+			PathBuf::from,
+		)
 }
 
 fn load_json(name: &str) -> Value {
@@ -89,7 +89,7 @@ impl Config {
 			.as_object()
 			.and_then(|o| o.values().next())
 			.cloned()
-			.unwrap_or(json!({}));
+			.unwrap_or_else(|| json!({}));
 		let secondary = proxy
 			.get("secondary")
 			.filter(|s| s["enabled"].as_bool().unwrap_or(false))
@@ -104,7 +104,7 @@ impl Config {
 			.unwrap_or_else(|| "intelephense".to_owned());
 		Self {
 			intelephense,
-			lsp_settings: lsp_settings.clone(),
+			lsp_settings,
 			secondary,
 			inherit,
 		}
@@ -116,7 +116,7 @@ impl Config {
 			.lsp_settings
 			.get("settings")
 			.cloned()
-			.unwrap_or(json!({}));
+			.unwrap_or_else(|| json!({}));
 		if self.inherit {
 			settings["intelephense"]["diagnostics"]["undefinedVariables"] = json!("on");
 		}
@@ -277,7 +277,7 @@ fn drop_p1008(diags: Vec<Value>) -> Vec<Value> {
 		.collect()
 }
 
-fn send_diagnostics(sh: &Shared, uri: &str, version: Option<Value>, diags: Vec<Value>) {
+fn send_diagnostics(sh: &Shared, uri: &str, version: Option<Value>, diags: &[Value]) {
 	let mut params = json!({"uri": uri, "diagnostics": diags});
 	if let Some(version) = version {
 		params["version"] = version;
@@ -304,10 +304,10 @@ async fn refine(sh: &Sh, uri: &str, diags: Vec<Value>) -> Vec<Value> {
 	else {
 		return drop_p1008(diags);
 	};
-	if reply.provisional() {
-		if let Some(root) = reply.root() {
-			await_ready(sh, root.to_owned()); // provisional now; re-published when the daemon has built the index
-		}
+	if reply.provisional()
+		&& let Some(root) = reply.root()
+	{
+		await_ready(sh, root.to_owned()); // provisional now; re-published when the daemon has built the index
 	}
 	reply.result["diagnostics"]
 		.as_array()
@@ -320,7 +320,7 @@ fn publish(sh: &Sh, st: &mut State, uri: &str) {
 	let diags = merged(sh, st, uri);
 	let version = st.last_version.get(uri).cloned();
 	if !sh.config.inherit {
-		send_diagnostics(sh, uri, version, diags);
+		send_diagnostics(sh, uri, version, &diags);
 		return;
 	}
 	// The computation can take a while: do it in another task instead of holding the state, then publish (unless a newer
@@ -333,7 +333,7 @@ fn publish(sh: &Sh, st: &mut State, uri: &str) {
 		let refined = refine(&sh, &uri, diags).await;
 		let st = sh.state.lock().unwrap();
 		if st.pub_seq.get(&uri) == Some(&n) {
-			send_diagnostics(&sh, &uri, version, refined);
+			send_diagnostics(&sh, &uri, version, &refined);
 		}
 	});
 }
@@ -347,7 +347,7 @@ fn await_ready(sh: &Sh, root: String) {
 	tokio::spawn(async move {
 		loop {
 			match ask(&sh, "wait", json!({"root": root, "timeout": 60}), 90).await {
-				Some(reply) if !reply.result["ready"].as_bool().unwrap_or(false) => continue,
+				Some(reply) if !reply.result["ready"].as_bool().unwrap_or(false) => {}
 				_ => break,
 			}
 		}
@@ -506,13 +506,16 @@ fn self_include_definition(sh: &Sh, message: &Value) -> bool {
 		return false;
 	};
 	let text = String::from_utf8_lossy(&bytes);
-	let Some(source) = text.split('\n').nth(line as usize) else {
+	let Some(source) = text
+		.split('\n')
+		.nth(usize::try_from(line).unwrap_or(usize::MAX))
+	else {
 		return false;
 	};
 	let targets = include_paths(
 		&path,
 		source.trim_end_matches('\r'),
-		character as usize,
+		usize::try_from(character).unwrap_or(usize::MAX),
 		None,
 	);
 	if targets.is_empty() {
@@ -530,9 +533,9 @@ fn self_include_definition(sh: &Sh, message: &Value) -> bool {
 }
 
 /// One message from the client.
-fn route(sh: &Sh, body: Vec<u8>) {
-	let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-		sh.primary.send_bytes(&body);
+fn route(sh: &Sh, body: &[u8]) {
+	let Ok(message) = serde_json::from_slice::<Value>(body) else {
+		sh.primary.send_bytes(body);
 		return;
 	};
 	let method = message["method"].as_str().unwrap_or("").to_owned();
@@ -544,17 +547,17 @@ fn route(sh: &Sh, body: Vec<u8>) {
 		}
 	};
 	if method == "initialize" {
-		sh.primary.send_bytes(&body);
+		sh.primary.send_bytes(body);
 		if sh.config.inherit {
 			open_workspace(sh, &message["params"]);
 		}
 		if let (Some(secondary), Some(settings)) = (&sh.secondary, &sh.config.secondary) {
-			let mut copy = message.clone();
+			let mut copy = message;
 			let mut options = copy["params"]
 				.get("initializationOptions")
 				.filter(|o| !o.is_null())
 				.cloned()
-				.unwrap_or(json!({}));
+				.unwrap_or_else(|| json!({}));
 			if let Some(storage) = options["storagePath"].as_str().filter(|s| !s.is_empty()) {
 				options["storagePath"] = json!(format!(
 					"{storage}{}",
@@ -573,7 +576,7 @@ fn route(sh: &Sh, body: Vec<u8>) {
 	{
 		// line 1, column 1 of a file: answered with the includers
 	} else if method == "shutdown" {
-		both(&body);
+		both(body);
 	} else if !method.is_empty() && !has_id {
 		if sh.config.inherit
 			&& matches!(
@@ -590,12 +593,106 @@ fn route(sh: &Sh, body: Vec<u8>) {
 			method.as_str(),
 			"workspace/didChangeConfiguration" | "$/cancelRequest"
 		) {
-			sh.primary.send_bytes(&body);
+			sh.primary.send_bytes(body);
 		} else {
-			both(&body);
+			both(body);
 		}
 	} else {
-		sh.primary.send_bytes(&body); // requests, and replies to the server's requests, go to the primary only
+		sh.primary.send_bytes(body); // requests, and replies to the server's requests, go to the primary only
+	}
+}
+
+/// Start the secondary server (an older PHP version, for its diagnostics only) when the configuration asks for one.
+fn spawn_secondary(
+	config: &Config,
+	args: &[String],
+) -> (
+	Option<Server>,
+	Option<tokio::process::ChildStdout>,
+	Option<Child>,
+) {
+	let mut secondary_parts = None;
+	if let Some(settings) = &config.secondary {
+		let mut second = config.settings_for_server();
+		second["intelephense"]["environment"]["phpVersion"] =
+			json!(settings["phpVersion"].as_str().unwrap_or("7.2.0"));
+		match spawn_server(config, second, args) {
+			Ok(spawned) => secondary_parts = Some(spawned),
+			Err(e) => eprintln!("php-include-lsp: cannot start the secondary: {e}"),
+		}
+	}
+	match secondary_parts {
+		Some((server, out, child)) => (Some(server), Some(out), Some(child)),
+		None => (None, None, None),
+	}
+}
+
+/// Read the secondary server's output: only its diagnostics are used.
+fn spawn_secondary_reader(sh: &Sh, secondary_out: tokio::process::ChildStdout) {
+	let reading = Arc::clone(sh);
+	tokio::spawn(async move {
+		let mut out = BufReader::new(secondary_out);
+		let secondary = reading.secondary.as_ref().expect("the secondary exists");
+		while let Ok(Some(body)) = read_frame(&mut out).await {
+			let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+				continue;
+			};
+			let method = message["method"].as_str().unwrap_or("");
+			if method == "workspace/configuration" && message.get("id").is_some() {
+				secondary.answer_configuration(&message);
+			} else if method == "textDocument/publishDiagnostics" {
+				let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
+				let mut st = reading.state.lock().unwrap();
+				st.diag_secondary.insert(
+					uri.clone(),
+					message["params"]["diagnostics"]
+						.as_array()
+						.cloned()
+						.unwrap_or_default(),
+				);
+				if st.diag_primary.contains_key(&uri) {
+					publish(&reading, &mut st, &uri); // wait for the primary's diagnostics so that duplicates do not flash
+				}
+			} else if !method.is_empty() && message.get("id").is_some() {
+				// accept the secondary's requests (progress creation, capability registration, ...) without doing anything
+				secondary.send(&json!({"jsonrpc": "2.0", "id": message["id"], "result": null}));
+			}
+			// the secondary's responses and progress notifications are dropped
+		}
+	});
+}
+
+/// Everything the primary server says: the diagnostics are merged with the secondary's, the rest goes to the client as it is.
+async fn forward_primary(sh: &Sh, primary_out: tokio::process::ChildStdout) {
+	let mut out = BufReader::new(primary_out);
+	while let Ok(Some(body)) = read_frame(&mut out).await {
+		let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+			let _ = sh.to_client.send(Some(body));
+			continue;
+		};
+		let method = message["method"].as_str().unwrap_or("");
+		if method == "workspace/configuration" && message.get("id").is_some() {
+			sh.primary.answer_configuration(&message);
+			continue;
+		}
+		if method == "textDocument/publishDiagnostics" {
+			let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
+			let mut st = sh.state.lock().unwrap();
+			st.diag_primary.insert(
+				uri.clone(),
+				message["params"]["diagnostics"]
+					.as_array()
+					.cloned()
+					.unwrap_or_default(),
+			);
+			if let Some(version) = message["params"].get("version") {
+				st.last_version.insert(uri.clone(), version.clone());
+			}
+			publish(sh, &mut st, &uri);
+			drop(st);
+			continue;
+		}
+		let _ = sh.to_client.send(Some(body));
 	}
 }
 
@@ -609,20 +706,7 @@ pub async fn run(args: Vec<String>) -> i32 {
 				return 1;
 			}
 		};
-	let mut secondary_parts = None;
-	if let Some(settings) = &config.secondary {
-		let mut second = config.settings_for_server();
-		second["intelephense"]["environment"]["phpVersion"] =
-			json!(settings["phpVersion"].as_str().unwrap_or("7.2.0"));
-		match spawn_server(&config, second, &args) {
-			Ok(spawned) => secondary_parts = Some(spawned),
-			Err(e) => eprintln!("php-include-lsp: cannot start the secondary: {e}"),
-		}
-	}
-	let (secondary, secondary_out, mut secondary_child) = match secondary_parts {
-		Some((server, out, child)) => (Some(server), Some(out), Some(child)),
-		None => (None, None, None),
-	};
+	let (secondary, secondary_out, mut secondary_child) = spawn_secondary(&config, &args);
 
 	// Everything for the client goes through one task, in order.
 	let (to_client, mut client_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
@@ -651,7 +735,7 @@ pub async fn run(args: Vec<String>) -> i32 {
 	tokio::spawn(async move {
 		let mut stdin = BufReader::new(tokio::io::stdin());
 		while let Ok(Some(body)) = read_frame(&mut stdin).await {
-			route(&routing, body);
+			route(&routing, &body);
 		}
 		routing.primary.close();
 		if let Some(secondary) = &routing.secondary {
@@ -672,69 +756,11 @@ pub async fn run(args: Vec<String>) -> i32 {
 
 	// secondary -> (diagnostics only)
 	if let Some(secondary_out) = secondary_out {
-		let reading = Arc::clone(&sh);
-		tokio::spawn(async move {
-			let mut out = BufReader::new(secondary_out);
-			let secondary = reading.secondary.as_ref().expect("the secondary exists");
-			while let Ok(Some(body)) = read_frame(&mut out).await {
-				let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-					continue;
-				};
-				let method = message["method"].as_str().unwrap_or("");
-				if method == "workspace/configuration" && message.get("id").is_some() {
-					secondary.answer_configuration(&message);
-				} else if method == "textDocument/publishDiagnostics" {
-					let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
-					let mut st = reading.state.lock().unwrap();
-					st.diag_secondary.insert(
-						uri.clone(),
-						message["params"]["diagnostics"]
-							.as_array()
-							.cloned()
-							.unwrap_or_default(),
-					);
-					if st.diag_primary.contains_key(&uri) {
-						publish(&reading, &mut st, &uri); // wait for the primary's diagnostics so that duplicates do not flash
-					}
-				} else if !method.is_empty() && message.get("id").is_some() {
-					// accept the secondary's requests (progress creation, capability registration, ...) without doing anything
-					secondary.send(&json!({"jsonrpc": "2.0", "id": message["id"], "result": null}));
-				}
-				// the secondary's responses and progress notifications are dropped
-			}
-		});
+		spawn_secondary_reader(&sh, secondary_out);
 	}
 
 	// primary -> client
-	let mut out = BufReader::new(primary_out);
-	while let Ok(Some(body)) = read_frame(&mut out).await {
-		let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-			let _ = sh.to_client.send(Some(body));
-			continue;
-		};
-		let method = message["method"].as_str().unwrap_or("");
-		if method == "workspace/configuration" && message.get("id").is_some() {
-			sh.primary.answer_configuration(&message);
-			continue;
-		}
-		if method == "textDocument/publishDiagnostics" {
-			let uri = message["params"]["uri"].as_str().unwrap_or("").to_owned();
-			let mut st = sh.state.lock().unwrap();
-			st.diag_primary.insert(
-				uri.clone(),
-				message["params"]["diagnostics"]
-					.as_array()
-					.cloned()
-					.unwrap_or_default(),
-			);
-			if let Some(version) = message["params"].get("version") {
-				st.last_version.insert(uri.clone(), version.clone());
-			}
-			publish(&sh, &mut st, &uri);
-			continue;
-		}
-		let _ = sh.to_client.send(Some(body));
-	}
+	forward_primary(&sh, primary_out).await;
 	let code = primary_child
 		.wait()
 		.await

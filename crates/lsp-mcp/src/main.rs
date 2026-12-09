@@ -1,3 +1,8 @@
+#![allow(
+	clippy::multiple_crate_versions,
+	reason = "rmcp pulls `syn` twice: `tracing-attributes` uses 2, `rmcp-macros` uses 3 (build time only)"
+)]
+
 mod server;
 
 use std::{path::PathBuf, sync::Arc};

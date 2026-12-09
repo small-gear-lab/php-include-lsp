@@ -23,6 +23,7 @@ use tokio::{
 pub const PROTOCOL: u32 = 1;
 
 /// `$XDG_RUNTIME_DIR/php-include-lsp` (or `/tmp/php-include-lsp-<uid>-run/php-include-lsp`), created with mode 0700.
+#[must_use]
 pub fn runtime_dir() -> PathBuf {
 	let base = std::env::var("XDG_RUNTIME_DIR")
 		.ok()
@@ -47,8 +48,8 @@ pub enum Error {
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
-			Error::Io(m) | Error::Protocol(m) => write!(f, "{m}"),
-			Error::Daemon { code, message } => write!(f, "{code}: {message}"),
+			Self::Io(m) | Self::Protocol(m) => write!(f, "{m}"),
+			Self::Daemon { code, message } => write!(f, "{code}: {message}"),
 		}
 	}
 }
@@ -67,6 +68,7 @@ pub struct Reply {
 }
 
 impl Reply {
+	#[must_use]
 	pub fn root(&self) -> Option<&str> {
 		self.meta.as_ref()?.get("root")?.as_str()
 	}
@@ -82,6 +84,7 @@ impl Reply {
 	}
 
 	/// `(files read, files in all)` of the index that is being built.
+	#[must_use]
 	pub fn progress(&self) -> (u64, u64) {
 		let progress = self.meta.as_ref().and_then(|m| m.get("progress"));
 		let number = |key: &str| {
@@ -100,6 +103,7 @@ pub struct Client {
 }
 
 impl Client {
+	#[must_use]
 	pub fn new(binary: PathBuf) -> Self {
 		Self {
 			binary,
@@ -108,6 +112,7 @@ impl Client {
 	}
 
 	/// `$PHP_INCLUDE_DAEMON_BIN`, else `php-include-daemon` next to the running executable.
+	#[must_use]
 	pub fn default_binary() -> PathBuf {
 		if let Some(path) = std::env::var_os("PHP_INCLUDE_DAEMON_BIN") {
 			return PathBuf::from(path);
@@ -118,13 +123,13 @@ impl Client {
 			.unwrap_or_else(|| PathBuf::from("php-include-daemon"))
 	}
 
-	fn socket(&self) -> PathBuf {
+	fn socket() -> PathBuf {
 		runtime_dir().join("daemon.sock")
 	}
 
 	async fn request(&self, method: &str, params: &Value, limit: Duration) -> Result<Reply, Error> {
 		let exchange = async {
-			let stream = UnixStream::connect(self.socket())
+			let stream = UnixStream::connect(Self::socket())
 				.await
 				.map_err(|e| io_error("cannot connect to the daemon", e))?;
 			let (reader, mut writer) = stream.into_split();
@@ -221,6 +226,10 @@ impl Client {
 	}
 
 	/// Make sure an up-to-date daemon is running.
+	///
+	/// # Errors
+	///
+	/// Fails when the daemon cannot be started or does not answer.
 	pub async fn ensure(&self) -> Result<(), Error> {
 		let mut checked = self.checked.lock().await;
 		if *checked {
@@ -239,7 +248,7 @@ impl Client {
 				.request("shutdown", &json!({}), Duration::from_secs(2))
 				.await;
 			for _ in 0..100 {
-				if !self.socket().exists() {
+				if !Self::socket().exists() {
 					break;
 				}
 				sleep(Duration::from_millis(50)).await;
@@ -247,11 +256,16 @@ impl Client {
 			self.spawn().await?;
 		}
 		*checked = true;
+		drop(checked);
 		Ok(())
 	}
 
 	/// Send a request (starting the daemon first if need be). If the daemon has exited in the meantime (it exits when idle),
 	/// it is started again and the request is sent once more.
+	///
+	/// # Errors
+	///
+	/// Fails when the daemon cannot be started or does not answer; an error the daemon itself answers with is `Error::Daemon`.
 	pub async fn call(&self, method: &str, params: Value, limit: Duration) -> Result<Reply, Error> {
 		self.ensure().await?;
 		match self.request(method, &params, limit).await {

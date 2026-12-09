@@ -46,7 +46,7 @@ Everything else is passed through to Intelephense untouched.
 
 ## Install
 
-Requirements: a Rust toolchain (1.89 or later, edition 2024) and the `intelephense` npm package (a Premium licence key is optional;
+Requirements: a Rust toolchain (1.90 or later, edition 2024) and the `intelephense` npm package (a Premium licence key is optional;
 it enables the paid features: implementation, declaration and type definition, rename).
 
 ```sh

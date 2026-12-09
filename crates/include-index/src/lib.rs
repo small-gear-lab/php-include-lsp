@@ -41,7 +41,7 @@ pub const MAX_INCLUDERS: usize = 300;
 static QUICK: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r"\b(?:include|require)(?:_once)?\b").unwrap());
 
-fn strength(label: Label) -> u8 {
+const fn strength(label: Label) -> u8 {
 	match label {
 		Label::Exact => 2,
 		Label::Candidate => 1,
@@ -78,7 +78,8 @@ pub struct Inc {
 
 impl Inc {
 	/// False when nothing is known about the target (unmapped constant, only variables, a file that does not exist).
-	pub fn known(&self) -> bool {
+	#[must_use]
+	pub const fn known(&self) -> bool {
 		!self.exact.is_empty() || !self.patterns.is_empty()
 	}
 }
@@ -220,17 +221,17 @@ pub struct Node {
 	pub file: String,
 	pub label: Option<Label>,
 	pub line: Option<usize>,
-	pub children: Vec<Node>,
+	pub children: Vec<Self>,
 	pub more: usize,
 }
 
 type Found = Option<(String, usize, u8)>;
 
 impl Index {
+	#[must_use]
 	pub fn new(root: &str) -> Self {
 		let cfg = find_config(&format!("{root}/x"))
-			.map(|(_, cfg)| cfg)
-			.unwrap_or(Value::Object(Default::default()));
+			.map_or_else(|| Value::Object(serde_json::Map::new()), |(_, cfg)| cfg);
 		let wrappers = wrappers_of(&cfg);
 		Self {
 			root: root.to_owned(),
@@ -261,14 +262,14 @@ impl Index {
 				"--",
 			])
 			.args(PATTERNS);
-		if let Ok(output) = command.output() {
-			if output.status.success() {
-				return String::from_utf8_lossy(&output.stdout)
-					.split('\0')
-					.filter(|f| !f.is_empty())
-					.map(|f| format!("{}/{f}", self.root))
-					.collect();
-			}
+		if let Ok(output) = command.output()
+			&& output.status.success()
+		{
+			return String::from_utf8_lossy(&output.stdout)
+				.split('\0')
+				.filter(|f| !f.is_empty())
+				.map(|f| format!("{}/{f}", self.root))
+				.collect();
 		}
 		let mut out = Vec::new();
 		let mut stack = vec![self.root.clone()];
@@ -393,6 +394,10 @@ impl Index {
 	}
 
 	/// Replace the entries of `path` with what `scan_file` read.
+	///
+	/// # Panics
+	///
+	/// Panics if a lock of the index was poisoned by a thread that panicked while holding it.
 	pub fn apply(&mut self, path: &str, scan: Scan) {
 		let Scan { mtime, edges: outs } = scan;
 		match (mtime, &outs) {
@@ -456,7 +461,7 @@ impl Index {
 			.keys()
 			.map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path))
 			.collect();
-		sized.sort_by(|a, b| b.0.cmp(&a.0));
+		sized.sort_by_key(|a| std::cmp::Reverse(a.0));
 		sized.into_iter().map(|(_, path)| path.clone()).collect()
 	}
 
@@ -481,6 +486,11 @@ impl Index {
 
 	// ---- lookups ----
 
+	/// The parse of the file at `path`, kept until its modification time changes.
+	///
+	/// # Panics
+	///
+	/// Panics if a lock of the index was poisoned by a thread that panicked while holding it.
 	pub fn get_parse(&self, path: &str) -> Arc<Parsed> {
 		let Some(mtime) = mtime_ns(path) else {
 			return Arc::default();
@@ -524,6 +534,10 @@ impl Index {
 	}
 
 	/// The include statements of `path` (only those in PHP code; the word in comments or HTML is ignored).
+	///
+	/// # Panics
+	///
+	/// Panics if a lock of the index was poisoned by a thread that panicked while holding it.
 	pub fn includes_of(&self, path: &str) -> Arc<Vec<Inc>> {
 		let Some(outs) = self.out.get(path) else {
 			return Arc::default();
@@ -534,10 +548,10 @@ impl Index {
 		let Some(mtime) = mtime_ns(path) else {
 			return Arc::default();
 		};
-		if let Some((mt, incs)) = self.caches.lock().unwrap().incs.get(path) {
-			if *mt == mtime {
-				return Arc::clone(incs);
-			}
+		if let Some((mt, incs)) = self.caches.lock().unwrap().incs.get(path)
+			&& *mt == mtime
+		{
+			return Arc::clone(incs);
 		}
 		let positions: HashMap<(usize, usize), u32> = self
 			.get_parse(path)
@@ -628,24 +642,25 @@ impl Index {
 
 	/// The files an include may pull in (patterns are expanded lazily here), and whether a pattern matches more than
 	/// `MAX_MATCHES` files (vague).
+	///
+	/// # Panics
+	///
+	/// Panics if a lock of the index was poisoned by a thread that panicked while holding it.
 	pub fn targets_of(&self, inc: &Inc) -> (Vec<(String, Label)>, bool) {
 		let mut out = inc.exact.clone();
 		let mut vague = false;
 		for (pattern, label) in &inc.patterns {
 			let cached = self.caches.lock().unwrap().globs.get(pattern).cloned();
-			let hits = match cached {
-				Some(hits) => hits,
-				None => {
-					let hits = glob_files(pattern);
-					self
-						.caches
-						.lock()
-						.unwrap()
-						.globs
-						.insert(pattern.clone(), hits.clone());
-					hits
-				}
-			};
+			let hits = cached.unwrap_or_else(|| {
+				let hits = glob_files(pattern);
+				self
+					.caches
+					.lock()
+					.unwrap()
+					.globs
+					.insert(pattern.clone(), hits.clone());
+				hits
+			});
 			if hits.len() > MAX_MATCHES {
 				vague = true;
 				continue;
@@ -693,12 +708,11 @@ impl Index {
 		seen: &mut HashSet<Seen>,
 		own: bool,
 	) -> Found {
-		if own {
-			if let Some(&l) = self.get_parse(path).defs.get(&(scope, name.to_owned())) {
-				if l <= line {
-					return Some((path.to_owned(), l, 2));
-				}
-			}
+		if own
+			&& let Some(&l) = self.get_parse(path).defs.get(&(scope, name.to_owned()))
+			&& l <= line
+		{
+			return Some((path.to_owned(), l, 2));
 		}
 		for inc in self.includes_of(path).iter() {
 			if inc.scope == scope && inc.line <= line {
@@ -842,13 +856,15 @@ impl Index {
 
 	/// `(includes, included_by)`: node trees of the files `path` includes and of the files that include it. Cycles are cut.
 	pub fn tree(&self, path: &str, depth: usize, breadth: usize, budget: usize) -> (Node, Node) {
-		let mut left = budget; // one budget for both directions, as in the Python code
-		let down = self.down(path, None, None, depth, &HashSet::new(), breadth, &mut left);
-		let up = self.up(path, None, None, depth, &HashSet::new(), breadth, &mut left);
+		let mut limits = TreeBudget {
+			breadth,
+			left: budget, // one budget for both directions, as in the Python code
+		};
+		let down = self.down(path, None, None, depth, &HashSet::new(), &mut limits);
+		let up = self.up(path, None, None, depth, &HashSet::new(), &mut limits);
 		(down, up)
 	}
 
-	#[allow(clippy::too_many_arguments)]
 	fn down(
 		&self,
 		path: &str,
@@ -856,8 +872,7 @@ impl Index {
 		line: Option<usize>,
 		depth: usize,
 		seen: &HashSet<String>,
-		breadth: usize,
-		left: &mut usize,
+		limits: &mut TreeBudget,
 	) -> Node {
 		let mut node = Node {
 			file: path.to_owned(),
@@ -877,26 +892,19 @@ impl Index {
 		}
 		let mut inner = seen.clone();
 		inner.insert(path.to_owned());
-		for (target, lb, ln) in kids.iter().take(breadth) {
-			if *left == 0 {
+		for (target, lb, ln) in kids.iter().take(limits.breadth) {
+			if limits.left == 0 {
 				break;
 			}
-			*left -= 1;
-			node.children.push(self.down(
-				target,
-				Some(*lb),
-				Some(*ln),
-				depth - 1,
-				&inner,
-				breadth,
-				left,
-			));
+			limits.left -= 1;
+			node
+				.children
+				.push(self.down(target, Some(*lb), Some(*ln), depth - 1, &inner, limits));
 		}
 		node.more = kids.len() - node.children.len();
 		node
 	}
 
-	#[allow(clippy::too_many_arguments)]
 	fn up(
 		&self,
 		path: &str,
@@ -904,8 +912,7 @@ impl Index {
 		line: Option<usize>,
 		depth: usize,
 		seen: &HashSet<String>,
-		breadth: usize,
-		left: &mut usize,
+		limits: &mut TreeBudget,
 	) -> Node {
 		let mut node = Node {
 			file: path.to_owned(),
@@ -920,24 +927,29 @@ impl Index {
 		let refs = self.includers_of(path);
 		let mut inner = seen.clone();
 		inner.insert(path.to_owned());
-		for r in refs.iter().take(breadth) {
-			if *left == 0 {
+		for r in refs.iter().take(limits.breadth) {
+			if limits.left == 0 {
 				break;
 			}
-			*left -= 1;
+			limits.left -= 1;
 			node.children.push(self.up(
 				&r.src,
 				Some(r.label),
 				Some(r.inc.line),
 				depth - 1,
 				&inner,
-				breadth,
-				left,
+				limits,
 			));
 		}
 		node.more = refs.len() - node.children.len();
 		node
 	}
+}
+
+/// How much of an include tree is read: the number of children of a node, and what is left of the number of nodes.
+struct TreeBudget {
+	breadth: usize,
+	left: usize,
 }
 
 #[cfg(test)]
@@ -950,10 +962,11 @@ mod tests {
 		let body = pattern
 			.split('*')
 			.map(|part| {
-				part
-					.bytes()
-					.map(|b| format!("\\x{b:02X}"))
-					.collect::<String>()
+				use std::fmt::Write as _;
+				part.bytes().fold(String::new(), |mut hex, b| {
+					let _ = write!(hex, "\\x{b:02X}");
+					hex
+				})
 			})
 			.collect::<Vec<_>>()
 			.join("[^/]*");
@@ -997,8 +1010,8 @@ mod tests {
 	/// The matcher gives what the regex gave, on many small random patterns and paths.
 	#[test]
 	fn glob_matches_the_regex() {
-		let alphabet = [b'a', b'b', b'/', b'*', b'.'];
-		let mut state = 0x2545F4914F6CDD1Du64;
+		let alphabet = *b"ab/*.";
+		let mut state = 0x2545_F491_4F6C_DD1D_u64;
 		let mut next = || {
 			state ^= state << 13;
 			state ^= state >> 7;

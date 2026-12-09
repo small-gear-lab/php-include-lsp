@@ -46,31 +46,37 @@ pub struct LspClient {
 	_child: Child,
 }
 
+#[must_use]
 pub fn path_to_uri(path: &Path) -> String {
 	let mut out = String::from("file://");
 	for byte in path.to_string_lossy().as_bytes() {
 		match byte {
 			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-				out.push(*byte as char)
+				out.push(*byte as char);
 			}
-			other => out.push_str(&format!("%{other:02X}")),
+			other => {
+				use std::fmt::Write as _;
+				let _ = write!(out, "%{other:02X}");
+			}
 		}
 	}
 	out
 }
 
+#[must_use]
 pub fn uri_to_path(uri: &str) -> String {
 	let rest = uri.strip_prefix("file://").unwrap_or(uri);
 	let bytes = rest.as_bytes();
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut i = 0;
 	while i < bytes.len() {
-		if bytes[i] == b'%' && i + 2 < bytes.len() {
-			if let Ok(v) = u8::from_str_radix(&rest[i + 1..i + 3], 16) {
-				out.push(v);
-				i += 3;
-				continue;
-			}
+		if bytes[i] == b'%'
+			&& i + 2 < bytes.len()
+			&& let Ok(v) = u8::from_str_radix(&rest[i + 1..i + 3], 16)
+		{
+			out.push(v);
+			i += 3;
+			continue;
 		}
 		out.push(bytes[i]);
 		i += 1;
@@ -79,6 +85,10 @@ pub fn uri_to_path(uri: &str) -> String {
 }
 
 /// Write one LSP message: the `Content-Length` header and the body.
+///
+/// # Errors
+///
+/// Fails when `writer` cannot be written to or flushed.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
 	writer: &mut W,
 	body: &[u8],
@@ -91,6 +101,10 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 }
 
 /// Read the body of one LSP message; `None` at the end of the stream (or when the header has no length).
+///
+/// # Errors
+///
+/// Fails when `reader` cannot be read from or the header is not valid.
 pub async fn read_frame<R: AsyncBufRead + Unpin>(
 	reader: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
@@ -120,6 +134,7 @@ async fn write_message(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<()>
 	let body = serde_json::to_vec(message)?;
 	let mut guard = stdin.lock().await;
 	write_frame(&mut *guard, &body).await?;
+	drop(guard);
 	Ok(())
 }
 
@@ -136,9 +151,8 @@ async fn read_loop(
 	shared: Arc<Shared>,
 ) {
 	loop {
-		let message = match read_message(&mut reader).await {
-			Ok(Some(message)) => message,
-			_ => break,
+		let Ok(Some(message)) = read_message(&mut reader).await else {
+			break;
 		};
 		*shared.last_activity.lock().await = Instant::now();
 		let method = message
@@ -180,8 +194,7 @@ async fn read_loop(
 							"[lsp {}] {}",
 							std::time::SystemTime::now()
 								.duration_since(std::time::UNIX_EPOCH)
-								.map(|d| d.as_secs() % 100000)
-								.unwrap_or(0),
+								.map_or(0, |d| d.as_secs() % 100_000),
 							text.chars().take(160).collect::<String>()
 						);
 					}
@@ -198,14 +211,14 @@ async fn read_loop(
 			},
 			// 要求への応答
 			(None, Some(id)) => {
-				if let Some(id) = id.as_i64() {
-					if let Some(sender) = shared.pending.lock().await.remove(&id) {
-						let outcome = match message.get("error") {
-							Some(error) => Err(error.to_string()),
-							None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-						};
-						let _ = sender.send(outcome);
-					}
+				if let Some(id) = id.as_i64()
+					&& let Some(sender) = shared.pending.lock().await.remove(&id)
+				{
+					let outcome = message.get("error").map_or_else(
+						|| Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+						|error| Err(error.to_string()),
+					);
+					let _ = sender.send(outcome);
 				}
 			}
 			(None, None) => {}
@@ -218,6 +231,11 @@ async fn read_loop(
 }
 
 impl LspClient {
+	/// Start the language server and complete the `initialize` handshake.
+	///
+	/// # Errors
+	///
+	/// Fails when the server cannot be started or does not answer `initialize`.
 	pub async fn start(
 		root: PathBuf,
 		command: &str,
@@ -291,6 +309,11 @@ impl LspClient {
 		&self.root
 	}
 
+	/// Send a request and wait for its reply.
+	///
+	/// # Errors
+	///
+	/// Fails when the server has exited, the request cannot be written, or the server answers with an error.
 	pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
 		if self.shared.dead.load(Ordering::SeqCst) {
 			bail!("言語サーバーのプロセスが終了している");
@@ -314,6 +337,11 @@ impl LspClient {
 		}
 	}
 
+	/// Send a notification.
+	///
+	/// # Errors
+	///
+	/// Fails when the message cannot be written to the server.
 	pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
 		write_message(
 			&self.stdin,
@@ -346,6 +374,10 @@ impl LspClient {
 	}
 
 	/// ファイルを開く（開いていなければ）。ファイルの URI を返す。
+	///
+	/// # Errors
+	///
+	/// Fails when the file cannot be read or the server cannot be notified.
 	pub async fn ensure_open(&self, path: &Path) -> Result<String> {
 		let absolute = if path.is_absolute() {
 			path.to_path_buf()
@@ -366,6 +398,7 @@ impl LspClient {
 				.await?;
 			opened.insert(uri.clone(), 1);
 		}
+		drop(opened);
 		Ok(uri)
 	}
 

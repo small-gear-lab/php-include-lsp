@@ -89,7 +89,7 @@ fn lsp_mcp(args: Vec<String>) -> i32 {
 	let split = args.iter().position(|a| a == "--");
 	let (mut before, mut after) = match split {
 		Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
-		None => (args.clone(), Vec::new()),
+		None => (args, Vec::new()),
 	};
 	let has = |before: &[String], flag: &str| {
 		before

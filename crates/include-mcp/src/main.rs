@@ -1,5 +1,9 @@
-//! MCP server (stdio) exposing the include index of the resident daemon as tools: who_includes, resolve_include,
-//! variable_origin, include_tree. The index itself lives in the daemon (see `include-daemon`).
+//! MCP server (stdio) exposing the include index of the resident daemon as tools: `who_includes`, `resolve_include`,
+//! `variable_origin`, `include_tree`. The index itself lives in the daemon (see `include-daemon`).
+#![allow(
+	clippy::multiple_crate_versions,
+	reason = "rmcp pulls `syn` twice: `tracing-attributes` uses 2, `rmcp-macros` uses 3 (build time only)"
+)]
 
 mod server;
 
@@ -18,13 +22,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// keep the daemon from exiting as idle while this server is alive.
 	let background = Arc::clone(&client);
 	tokio::spawn(async move {
-		if let Ok(folder) = std::env::current_dir() {
-			if let Err(e) = background
+		if let Ok(folder) = std::env::current_dir()
+			&& let Err(e) = background
 				.call("open", json!({"folder": folder}), Duration::from_secs(30))
 				.await
-			{
-				eprintln!("php-include-mcp: {e}");
-			}
+		{
+			eprintln!("php-include-mcp: {e}");
 		}
 		loop {
 			tokio::time::sleep(Duration::from_secs(300)).await;

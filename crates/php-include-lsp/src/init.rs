@@ -68,7 +68,7 @@ fn basename(path: &str) -> &str {
 	path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The path that a define()'s expression stands for, or None (no constant in it, an unknown constant, an absolute path).
+/// The path that a `define()`'s expression stands for, or None (no constant in it, an unknown constant, an absolute path).
 fn value(expr: &str, table: &Ordered) -> Option<String> {
 	let tokens: Vec<_> = TOKEN.captures_iter(expr).collect();
 	if !tokens.iter().any(|c| c.get(1).is_some()) {
@@ -213,6 +213,97 @@ pub fn run(args: Vec<String>) -> i32 {
 	}
 }
 
+/// Resolve the chains of definitions (A = B . 'x', B = `ROOT_PATH` . 'y') over several passes: a definition that equals the main
+/// one is dropped, one that differs goes to the `scopes` of its directory.
+fn resolve_defs(
+	defs: Vec<(String, String, String, u8)>,
+	root_consts: &[String],
+	consts: &mut Ordered,
+	scopes: &mut BTreeMap<String, Ordered>,
+) {
+	let mut pending: Vec<_> = defs
+		.into_iter()
+		.filter(|d| !root_consts.contains(&d.0))
+		.collect();
+	for _ in 0..6 {
+		// resolve chains (A = B . 'x', B = ROOT_PATH . 'y')
+		let mut rest = Vec::new();
+		for (name, expr, f, prio) in &pending {
+			let Some(v) = value(expr, consts) else {
+				rest.push((name.clone(), expr.clone(), f.clone(), *prio));
+				continue;
+			};
+			if *prio == 0 || consts.get(name).is_none() {
+				consts.set(name, v);
+			} else if consts.get(name) != Some(&v) {
+				let base = dirname(f);
+				let scope = if basename(base) == "src" {
+					dirname(base)
+				} else {
+					base
+				};
+				scopes.entry(scope.to_owned()).or_default().set(name, v);
+			}
+		}
+		if rest.len() == pending.len() {
+			break;
+		}
+		pending = rest;
+	}
+}
+
+/// Keep the generated file out of `git status`: add it to `.git/info/exclude`.
+fn update_exclude(root: &str) -> Result<(), String> {
+	let exclude_rel = git(root, &["rev-parse", "--git-path", "info/exclude"])?
+		.trim()
+		.to_owned();
+	let exclude = Path::new(root).join(exclude_rel);
+	if let Some(dir) = exclude.parent() {
+		let _ = std::fs::create_dir_all(dir);
+	}
+	let current = std::fs::read_to_string(&exclude).unwrap_or_default();
+	if !current.split('\n').any(|l| l == format!("/{NAME}")) {
+		let sep = if current.is_empty() || current.ends_with('\n') {
+			""
+		} else {
+			"\n"
+		};
+		let _ = std::fs::write(&exclude, format!("{current}{sep}/{NAME}\n"));
+	}
+	Ok(())
+}
+
+/// The text of the file: the constants, the scopes, and the hand-written `wrappers` kept as they are.
+fn render(
+	consts: &Ordered,
+	scopes: &BTreeMap<String, Ordered>,
+	old: &HashMap<String, Box<RawValue>>,
+) -> String {
+	use std::fmt::Write as _;
+	let mut body = format!("{{\n  \"constants\": {}", constants_json(consts, 2));
+	if !scopes.is_empty() {
+		let items: Vec<String> = scopes
+			.iter()
+			.map(|(p, c)| {
+				format!(
+					"    {{\n      \"path\": {},\n      \"constants\": {}\n    }}",
+					quote(&format!("{p}/")),
+					constants_json(c, 6)
+				)
+			})
+			.collect();
+		let _ = write!(body, ",\n  \"scopes\": [\n{}\n  ]", items.join(",\n"));
+	}
+	if let Some(wrappers) = old
+		.get("wrappers")
+		.filter(|w| serde_json::from_str::<Value>(w.get()).is_ok_and(|v| truthy(&v)))
+	{
+		let _ = write!(body, ",\n  \"wrappers\": {}", reformat(wrappers.get()));
+	}
+	body.push_str("\n}\n");
+	body
+}
+
 fn generate(
 	root_consts: &[String],
 	pattern: &str,
@@ -284,41 +375,13 @@ fn generate(
 				c[1].to_owned(),
 				c[2].to_owned(),
 				f.to_owned(),
-				if in_main_src { 0 } else { 1 },
+				u8::from(!in_main_src),
 			));
 		}
 	}
 	defs.sort_by_key(|d| d.3); // stable: main configs first, file order kept
 
-	let mut pending: Vec<_> = defs
-		.into_iter()
-		.filter(|d| !root_consts.contains(&d.0))
-		.collect();
-	for _ in 0..6 {
-		// resolve chains (A = B . 'x', B = ROOT_PATH . 'y')
-		let mut rest = Vec::new();
-		for (name, expr, f, prio) in &pending {
-			let Some(v) = value(expr, &consts) else {
-				rest.push((name.clone(), expr.clone(), f.clone(), *prio));
-				continue;
-			};
-			if *prio == 0 || consts.get(name).is_none() {
-				consts.set(name, v);
-			} else if consts.get(name) != Some(&v) {
-				let base = dirname(f);
-				let scope = if basename(base) == "src" {
-					dirname(base)
-				} else {
-					base
-				};
-				scopes.entry(scope.to_owned()).or_default().set(name, v);
-			}
-		}
-		if rest.len() == pending.len() {
-			break;
-		}
-		pending = rest;
-	}
+	resolve_defs(defs, root_consts, &mut consts, &mut scopes);
 
 	let out = Path::new(&root).join(NAME);
 	// The hand-written `wrappers` are kept as they are in the file (the order of their keys too).
@@ -326,45 +389,10 @@ fn generate(
 		.ok()
 		.and_then(|t| serde_json::from_str(&t).ok())
 		.unwrap_or_default();
-	let mut body = format!("{{\n  \"constants\": {}", constants_json(&consts, 2));
-	if !scopes.is_empty() {
-		let items: Vec<String> = scopes
-			.iter()
-			.map(|(p, c)| {
-				format!(
-					"    {{\n      \"path\": {},\n      \"constants\": {}\n    }}",
-					quote(&format!("{p}/")),
-					constants_json(c, 6)
-				)
-			})
-			.collect();
-		body.push_str(&format!(",\n  \"scopes\": [\n{}\n  ]", items.join(",\n")));
-	}
-	if let Some(wrappers) = old
-		.get("wrappers")
-		.filter(|w| serde_json::from_str::<Value>(w.get()).is_ok_and(|v| truthy(&v)))
-	{
-		body.push_str(&format!(",\n  \"wrappers\": {}", reformat(wrappers.get())));
-	}
-	body.push_str("\n}\n");
+	let body = render(&consts, &scopes, &old);
 	std::fs::write(&out, body).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
 
-	let exclude_rel = git(&root, &["rev-parse", "--git-path", "info/exclude"])?
-		.trim()
-		.to_owned();
-	let exclude = Path::new(&root).join(exclude_rel);
-	if let Some(dir) = exclude.parent() {
-		let _ = std::fs::create_dir_all(dir);
-	}
-	let current = std::fs::read_to_string(&exclude).unwrap_or_default();
-	if !current.split('\n').any(|l| l == format!("/{NAME}")) {
-		let sep = if current.is_empty() || current.ends_with('\n') {
-			""
-		} else {
-			"\n"
-		};
-		let _ = std::fs::write(&exclude, format!("{current}{sep}/{NAME}\n"));
-	}
+	update_exclude(&root)?;
 	println!(
 		"{}: {} constants, {} scopes (main web root: {main_root})",
 		out.display(),

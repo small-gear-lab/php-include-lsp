@@ -86,7 +86,7 @@ async fn main() {
 		round += 1;
 		for repo in daemon.repos() {
 			if repo.is_ready() {
-				let relist = round % 10 == 0;
+				let relist = round.is_multiple_of(10);
 				let _ = tokio::task::spawn_blocking(move || repo.index.write().unwrap().poll(relist)).await;
 			}
 		}

@@ -14,7 +14,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$([A-Za-z_]\w*)").unwrap());
-static PLAIN: LazyLock<Mutex<HashMap<String, (i128, Arc<Parsed>)>>> = LazyLock::new(Mutex::default);
+type PlainCache = Mutex<HashMap<String, (i128, Arc<Parsed>)>>;
+static PLAIN: LazyLock<PlainCache> = LazyLock::new(Mutex::default);
 
 /// Whether `line` of `path` is at the file level (not inside a function); true when the file cannot be read.
 /// Works without an index: it is how the diagnostics are sorted before the index is ready, and without a mapping file.
@@ -29,19 +30,18 @@ fn in_global_scope(path: &str, line: usize) -> bool {
 		.get(path)
 		.filter(|(mt, _)| *mt == mtime)
 		.map(|(_, p)| Arc::clone(p));
-	let parsed = match cached {
-		Some(parsed) => parsed,
-		None => {
-			let Ok(bytes) = fs::read(path) else {
-				return true;
-			};
-			let parsed = Arc::new(php_scope::parse(String::from_utf8_lossy(&bytes).as_bytes()));
-			PLAIN
-				.lock()
-				.unwrap()
-				.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
-			parsed
-		}
+	let parsed = if let Some(parsed) = cached {
+		parsed
+	} else {
+		let Ok(bytes) = fs::read(path) else {
+			return true;
+		};
+		let parsed = Arc::new(php_scope::parse(String::from_utf8_lossy(&bytes).as_bytes()));
+		PLAIN
+			.lock()
+			.unwrap()
+			.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
+		parsed
 	};
 	php_scope::scope_at(&parsed.scopes, line) == 0
 }
@@ -55,7 +55,7 @@ pub fn refine(
 	diagnostics: &[Value],
 	hint: bool,
 ) -> Vec<Value> {
-	let root = index.map(|ix| ix.root.as_str()).unwrap_or("");
+	let root = index.map_or("", |ix| ix.root.as_str());
 	let rel = |p: &str| relpath(p, root);
 	let mut out: Vec<Value> = Vec::new();
 	for d in diagnostics {
@@ -66,7 +66,8 @@ pub fn refine(
 				.and_then(Value::as_str)
 				.unwrap_or("")
 				.to_owned();
-			let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+			let line =
+				usize::try_from(d["range"]["start"]["line"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
 			match (index.filter(|_| ready), VARIABLE.captures(&message)) {
 				(None, _) => {
 					if in_global_scope(path, line) {
