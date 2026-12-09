@@ -1,2 +1,4 @@
+# The Python code of reference/ is what the Rust crates were ported from, and test/*_parity.py compares syntax trees. The grammar has to be the
+# same one on both sides: tree-sitter-php is pinned to the version of Cargo.lock. tree-sitter itself (the runtime) can be newer.
 tree-sitter>=0.27.0
-tree-sitter-php>=0.25.2
+tree-sitter-php==0.25.2
