@@ -11,7 +11,8 @@
 #      ${SGL_CHECK_PATTERNS:-${XDG_CONFIG_HOME:-$HOME/.config}/sgl-check-publishable.patterns}
 #    See check-publishable.patterns.example. Only file:line is printed, never the matching text.
 # 3. The author and committer address of every commit must match SGL_ALLOWED_EMAIL_RE
-#    (default: GitHub noreply addresses).
+#    (default: GitHub noreply addresses, and noreply@github.com: the committer of what GitHub itself commits, such as a merge on
+#    its web site or an update of Dependabot).
 #
 # The build output (target/) and the Python libraries of the reference (lib/) are skipped: they are git-ignored and never published.
 # Exit status: 0 everything passed, 1 something failed, 2 a tool is missing.
@@ -88,7 +89,7 @@ else
 fi
 
 if git rev-parse --verify -q HEAD >/dev/null; then
-    allowed=${SGL_ALLOWED_EMAIL_RE:-'@users\.noreply\.github\.com$'}
+    allowed=${SGL_ALLOWED_EMAIL_RE:-'@users\.noreply\.github\.com$|^noreply@github\.com$'}
     others=$(git log --all --format='%ae%n%ce' | sort -u | rg -v -e "$allowed")
     if [ -n "$others" ]; then
         bad "commit author/committer addresses"
