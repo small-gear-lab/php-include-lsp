@@ -1,19 +1,13 @@
 """A tree-sitter based replacement for scope.py: extracts variable scopes, variable definitions and include statements
 from the PHP syntax tree. parse() returns the same structure as scope.parse().
 
-Requires the `tree-sitter` and `tree-sitter-php` packages (see requirements.txt; install them with
-`pip install --target lib -r requirements.txt` in the repository root, or anywhere on sys.path). Importing this module
-raises ImportError when they are missing, so callers can fall back to scope.py.
+Requires the `tree-sitter` and `tree-sitter-php` packages (see pyproject.toml; `uv sync` in the repository root installs them, and
+`uv run` starts a script with them). Importing this module raises ImportError when they are missing, so callers can fall back to
+scope.py.
 
 The work is done by one tree-sitter query (in C); Python only sorts the captured nodes by position and tracks which function
 each of them is in, so the cost is proportional to the number of interesting nodes, not to the size of the tree.
 """
-import os, sys
-
-_LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'lib')
-if os.path.isdir(_LIB) and _LIB not in sys.path:
-    sys.path.insert(0, _LIB)
-
 import tree_sitter_php
 import threading
 from tree_sitter import Language, Parser, Query, QueryCursor

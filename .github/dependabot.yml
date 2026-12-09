@@ -8,8 +8,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  # requirements.txt: only the reference code and the parity scripts use it (see README), so monthly is enough
-  - package-ecosystem: pip
+  # pyproject.toml and uv.lock: only the reference code and the parity scripts use them (see README), so monthly is enough. The
+  # grammar (tree-sitter-php) has to follow Cargo.lock.
+  - package-ecosystem: uv
     directory: /
     schedule:
       interval: monthly

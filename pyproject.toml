@@ -1,0 +1,13 @@
+[project]
+name = "php-include-lsp-reference"
+version = "0.1.0"
+description = "The Python code that the Rust crates were ported from (reference/), and what the parity checks in test/ need to run it"
+requires-python = ">=3.11"
+dependencies = [
+    "tree-sitter>=0.27.0",
+    # The parity checks compare syntax trees, so the grammar has to be the same one as on the Rust side (Cargo.lock): pinned.
+    "tree-sitter-php==0.25.2",
+]
+
+[tool.uv]
+package = false   # scripts only, nothing to install

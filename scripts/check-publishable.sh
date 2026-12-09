@@ -14,7 +14,7 @@
 #    (default: GitHub noreply addresses, and noreply@github.com: the committer of what GitHub itself commits, such as a merge on
 #    its web site or an update of Dependabot).
 #
-# The build output (target/) and the Python libraries of the reference (lib/) are skipped: they are git-ignored and never published.
+# The build output (target/) and the Python environment of the reference (.venv/) are skipped: they are git-ignored and never published.
 # Exit status: 0 everything passed, 1 something failed, 2 a tool is missing.
 set -uo pipefail
 
@@ -31,7 +31,7 @@ for tool in gitleaks rg python3 git; do
 done
 
 # Keep in step with the allowlist in .gitleaks.toml.
-excludes=(--glob '!.git/**' --glob '!target/**' --glob '!lib/**')
+excludes=(--glob '!.git/**' --glob '!target/**' --glob '!.venv/**')
 
 # check_pattern <label> <ripgrep regex>
 check_pattern() {

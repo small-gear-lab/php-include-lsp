@@ -369,18 +369,19 @@ the daemon and MCP tests on the oldest supported compiler. The few `allow`s in t
 
 `reference/` holds the Python code that `include-resolver`, `php-scope` and `include-index` were ported from (`inject.py`,
 `scope_ts.py`, `scope.py`, `index.py`). Nothing runs it; the parity scripts use it as the reference that the Rust output is compared
-with. It needs Python 3.9+ and tree-sitter-php:
+with. It needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). `pyproject.toml` lists the tree-sitter packages, `uv.lock` pins them, and the grammar
+(tree-sitter-php) is the version of `Cargo.lock`:
 
 ```sh
-pip install --target lib -r requirements.txt     # in the repository root; lib/ is git-ignored and found automatically
+uv sync     # in the repository root: creates .venv/ (git-ignored); `uv run` does it by itself when it is missing
 ```
 
 The parity checks print the same lines from the Python code and from a Rust tool, so that the outputs can be diffed:
 
 ```sh
-test/inject_parity.py FILE... > py.txt;  target/release/inject_scan FILE... > rs.txt;  diff py.txt rs.txt    # the include statements of lines
-test/scope_parity.py  FILE... > py.txt;  target/release/scope_scan  FILE... > rs.txt;  diff py.txt rs.txt    # scopes, definitions, includes
-test/index_parity.py  ROOT    > py.txt;  target/release/index_probe ROOT     > rs.txt;  diff py.txt rs.txt    # includers, targets, origins, trees
+uv run test/inject_parity.py FILE... > py.txt;  target/release/inject_scan FILE... > rs.txt;  diff py.txt rs.txt    # the include statements of lines
+uv run test/scope_parity.py  FILE... > py.txt;  target/release/scope_scan  FILE... > rs.txt;  diff py.txt rs.txt    # scopes, definitions, includes
+uv run test/index_parity.py  ROOT    > py.txt;  target/release/index_probe ROOT     > rs.txt;  diff py.txt rs.txt    # includers, targets, origins, trees
 ```
 
 `index_probe` takes `PROBE_THREADS` (the number of threads of the parse, 0 for one per CPU) and `PROBE_PARSE_ONLY`.

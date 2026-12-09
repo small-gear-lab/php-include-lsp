@@ -24,7 +24,7 @@ from collections import namedtuple
 
 import inject
 try:
-    import scope_ts as scope  # tree-sitter based (accurate); see requirements.txt
+    import scope_ts as scope  # tree-sitter based (accurate); see pyproject.toml
 except ImportError:
     import scope          # regex based fallback, no dependencies
 
