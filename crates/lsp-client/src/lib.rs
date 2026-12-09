@@ -24,7 +24,12 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const READY_MAX_WAIT: Duration = Duration::from_secs(600);
+/// How long the language server has to be quiet, after it began to index, for the index to count as ready. The end of the indexing
+/// is logged ("Indexing finished"), so this only matters when that line never comes.
 const READY_QUIET: Duration = Duration::from_secs(3);
+/// The same, once the indexer has said that it is working through a queue: it logs nothing between the start and the end of the
+/// queue, and a large workspace takes a while.
+const READY_QUIET_QUEUED: Duration = Duration::from_secs(120);
 
 struct Shared {
 	pending: Pending,
@@ -32,6 +37,7 @@ struct Shared {
 	diag_notify: Notify,
 	last_activity: Mutex<Instant>,
 	index_started: AtomicBool,
+	index_queued: AtomicBool,
 	index_done: AtomicBool,
 	ready: AtomicBool,
 	dead: AtomicBool,
@@ -201,6 +207,9 @@ async fn read_loop(
 					if text.contains("Indexer:") {
 						shared.index_started.store(true, Ordering::SeqCst);
 					}
+					if text.contains("Processing queue") {
+						shared.index_queued.store(true, Ordering::SeqCst);
+					}
 					if text.contains("Indexing ended")
 						|| (text.contains("files indexed") && !text.contains("cancelled"))
 					{
@@ -258,6 +267,7 @@ impl LspClient {
 			diag_notify: Notify::new(),
 			last_activity: Mutex::new(Instant::now()),
 			index_started: AtomicBool::new(false),
+			index_queued: AtomicBool::new(false),
 			index_done: AtomicBool::new(false),
 			ready: AtomicBool::new(false),
 			dead: AtomicBool::new(false),
@@ -367,7 +377,12 @@ impl LspClient {
 				self.shared.ready.store(true, Ordering::SeqCst);
 				return;
 			}
-			let quiet = self.shared.last_activity.lock().await.elapsed() > READY_QUIET;
+			let quiet_for = if self.shared.index_queued.load(Ordering::SeqCst) {
+				READY_QUIET_QUEUED
+			} else {
+				READY_QUIET
+			};
+			let quiet = self.shared.last_activity.lock().await.elapsed() > quiet_for;
 			if self.shared.index_started.load(Ordering::SeqCst) && quiet {
 				self.shared.ready.store(true, Ordering::SeqCst);
 				return;

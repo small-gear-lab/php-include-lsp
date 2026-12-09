@@ -17,7 +17,7 @@ open(os.path.join(beta, 'only_beta.php'), 'w').write('<?php\n')
 
 IDLE = 3
 p = subprocess.Popen([BIN, '--workspace', alpha, '--workspace', beta, '--lsp-command', sys.executable, '--storage-path', storage,
-                      '--idle-secs', str(IDLE), '--', os.path.join(here, 'fake_lsp.py'), log],
+                      '--idle-secs', str(IDLE), '--', os.path.join(here, 'fake_lsp.py'), log, '4'],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n = [0]
 
@@ -69,6 +69,12 @@ wait_for(lambda: len(starts()) == 1, 'the default workspace did not start')
 assert starts()[0]['root'] == 'file://' + alpha, starts()
 err, text = tool('workspaces')
 assert not err and f'{alpha}（既定）' in text and f'{beta} 停止中' in text, text
+
+# the first question that needs the index waits for it: the index of alpha takes 4 s, and says nothing in between
+began = time.time()
+err, text = tool('references', symbol='sym')
+assert not err and text == '1 件\nfound.php:1:1', text
+assert time.time() - began > 2, f'answered after {time.time() - began:.1f}s: the index was not waited for'
 
 # which workspace answers
 err, text = tool('hover', file=os.path.join(alpha, 'x.php'), line=1, column=1)
