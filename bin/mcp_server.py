@@ -19,7 +19,8 @@ TOOLS = [
                      'required': ['file', 'line']}},
     {'name': 'variable_origin',
      'description': 'Where a variable comes from at a line, through the include flow (earlier definitions in the file, files included earlier, '
-                    'and the including files up to their include line), and how certain that is.',
+                    'and the including files up to their include line), and how reliable the path is (exact edges are statically resolved; '
+                    'that is a statement about the include edges, not a guarantee that the variable is set at run time).',
      'inputSchema': {'type': 'object', 'properties': {'file': FILE, 'line': {'type': 'integer', 'description': '1-based line number'},
                                                       'name': {'type': 'string', 'description': 'variable name, with or without $'}},
                      'required': ['file', 'line', 'name']}},
@@ -105,9 +106,9 @@ def variable_origin(args):
     if kind == 'own':
         return f'{where} is defined earlier in the same file (line {info[1] + 1}).'
     if kind == 'inherited':
-        return f'{where} is defined in {_rel(root, info[0])}:{info[1] + 1}, reached through exact include edges (certain).'
+        return f'{where} is defined in {_rel(root, info[0])}:{info[1] + 1}, reached through exact include edges only (statically resolved; not a guarantee that it is set at run time).'
     if kind == 'maybe':
-        return f'{where} may be defined in {_rel(root, info[0])}:{info[1] + 1}, but only through a candidate or fuzzy include edge (uncertain).'
+        return f'{where} may be defined in {_rel(root, info[0])}:{info[1] + 1}, but only through a candidate or fuzzy include edge (less reliable).'
     if kind == 'missing':
         return f'{where} is not defined in any of the {info} includers.'
     if kind == 'undefined':

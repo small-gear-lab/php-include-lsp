@@ -122,6 +122,12 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
 
 - Variable definitions are read by `bin/scope.py`: assignments, `foreach`, `global`/`static`, parameters, `list()`, `catch`, and
   variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a diagnostic.
+- Limits, by design (the goal is to hide false positives, not to analyse control flow):
+  - a definition is found by the first path that has one (it does not say which definition applies), and one path is enough:
+    "defined" does not mean every includer defines it
+  - include statements are read line by line, so an include whose expression spans several lines is not followed
+  - the daemon reads files from disk, so changes in an unsaved editor buffer are not reflected until it is saved
+  - a fuzzy lookup scans every pattern, so its cost grows with the number of dynamic includes (a few ms for about 1,600 patterns)
 - Conditional includes and execution order are not considered (only line order). A pattern with several matches counts a definition
   in any of the first 5. A pattern that matches more than 30 files, or none, makes the flow unknown, and so does a file with more
   than 300 includers (a shared part).
@@ -134,7 +140,7 @@ proxy. Run it from the repository (it starts indexing its working directory righ
 
 - `who_includes(file)`: the includers with their label (`exact` / `candidate` / `fuzzy`), file and line
 - `resolve_include(file, line)`: the files the include statement(s) on that line point to
-- `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how certain that is
+- `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how reliable that path is (exact edges are statically resolved; not a guarantee at run time)
 - `include_tree(file, depth)`: includes and includers as trees
 
 Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude mcp add`:

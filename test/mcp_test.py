@@ -30,7 +30,7 @@ assert rpc('initialize', {'protocolVersion': '2025-06-18'})['result']['serverInf
 assert [t['name'] for t in rpc('tools/list')['result']['tools']] == ['who_includes', 'resolve_include', 'variable_origin', 'include_tree']
 err, t = tool('who_includes', file='part.php'); assert not err and 'exact     main.php:3' in t, t
 err, t = tool('resolve_include', file='main.php', line=3); assert not err and 'part.php' in t, t
-err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'certain' in t, t
+err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'exact include edges' in t, t
 err, t = tool('variable_origin', file='leaf.php', line=2, name='nope'); assert 'not defined in any' in t, t
 err, t = tool('include_tree', file='part.php', depth=2); assert 'leaf.php:3' in t and 'main.php:3' in t, t
 err, t = tool('who_includes', file='/etc/hostname'); assert err and 'intelephense-inject' in t, t
