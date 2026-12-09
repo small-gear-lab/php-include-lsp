@@ -21,7 +21,7 @@ use std::{
 use include_resolver::{Label, Mapping, constants_for, find_config, glob_files, scan_line, wrappers_of};
 use indexmap::IndexMap;
 use php_scope::Parsed;
-use regex::{Regex, bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder}};
+use regex::Regex;
 use serde_json::Value;
 
 pub const PATTERNS: [&str; 4] = ["*.php", "*.tpl", "*.inc", "*.phtml"];
@@ -79,20 +79,54 @@ pub struct Ref {
 }
 
 struct Fuzzy {
-	prefix: String,
-	suffix: String,
-	regex: BytesRegex,
+	glob: Glob,
 	label: Label,
 	line: usize,
 	col: usize,
 }
 
-/// A glob pattern in which `*` does not cross a slash, as a compiled byte regex (anchored at both ends). Unicode is off:
-/// paths are compared as bytes, which is the same result and much faster than a Unicode-aware `[^/]*`.
-fn glob_regex(pattern: &str) -> BytesRegex {
-	let literal = |part: &str| part.bytes().map(|b| format!("\\x{b:02X}")).collect::<String>();
-	let body = pattern.split('*').map(literal).collect::<Vec<_>>().join("[^/]*");
-	BytesRegexBuilder::new(&format!("^{body}$")).unicode(false).dot_matches_new_line(true).build().expect("an escaped pattern is a valid regex")
+/// A glob pattern in which `*` stands for any run of bytes without a slash (`*` does not cross a slash), matched against
+/// the whole path. It is the fixed pieces between the stars, compared one after another: the first against the beginning,
+/// the last against the end, and the ones in between from the left, each after a gap without a slash. Taking the leftmost
+/// place for a piece is always right: a later place only makes the gap longer, and the text between the two places has no
+/// slash (the later place needed that too).
+struct Glob {
+	parts: Vec<Vec<u8>>,
+}
+
+impl Glob {
+	fn new(pattern: &str) -> Self {
+		Self { parts: pattern.split('*').map(|part| part.as_bytes().to_vec()).collect() }
+	}
+
+	fn is_match(&self, path: &[u8]) -> bool {
+		let (first, last) = (&self.parts[0], &self.parts[self.parts.len() - 1]);
+		if self.parts.len() == 1 {
+			return path == first.as_slice();
+		}
+		if path.len() < first.len() + last.len() || !path.starts_with(first) || !path.ends_with(last) {
+			return false;
+		}
+		let mut rest = &path[first.len()..path.len() - last.len()];
+		for piece in &self.parts[1..self.parts.len() - 1] {
+			let Some(at) = find(rest, piece) else { return false };
+			if rest[..at].contains(&b'/') {
+				return false;
+			}
+			rest = &rest[at + piece.len()..];
+		}
+		!rest.contains(&b'/')
+	}
+}
+
+/// The first place of `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+	if needle.is_empty() {
+		return Some(0);
+	}
+	let first = needle[0];
+	let last_start = haystack.len().checked_sub(needle.len())?;
+	(0..=last_start).find(|&i| haystack[i] == first && haystack[i..].starts_with(needle))
 }
 
 fn mtime_ns(path: &str) -> Option<i128> {
@@ -288,9 +322,7 @@ impl Index {
 				self.inc.entry(target.clone()).or_default().insert(path.to_owned());
 			}
 			for (pattern, label) in &edge.patterns {
-				let prefix = pattern.split('*').next().unwrap_or("").to_owned();
-				let suffix = pattern.rsplit('*').next().unwrap_or("").to_owned();
-				self.fz.entry(path.to_owned()).or_default().push(Fuzzy { prefix, suffix, regex: glob_regex(pattern), label: *label, line: edge.line, col: edge.col });
+				self.fz.entry(path.to_owned()).or_default().push(Fuzzy { glob: Glob::new(pattern), label: *label, line: edge.line, col: edge.col });
 			}
 		}
 		self.out.insert(path.to_owned(), outs);
@@ -363,7 +395,7 @@ impl Index {
 			}
 		}
 		for (src, items) in &self.fz {
-			let hits: Vec<(usize, usize, Label)> = items.iter().filter(|f| path.starts_with(&f.prefix) && path.ends_with(&f.suffix) && f.regex.is_match(path.as_bytes())).map(|f| (f.line, f.col, f.label)).collect();
+			let hits: Vec<(usize, usize, Label)> = items.iter().filter(|f| f.glob.is_match(path.as_bytes())).map(|f| (f.line, f.col, f.label)).collect();
 			if hits.is_empty() {
 				continue;
 			}
@@ -607,5 +639,57 @@ impl Index {
 		}
 		node.more = refs.len() - node.children.len();
 		node
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use regex::bytes::RegexBuilder;
+
+	/// The regex that the matcher replaced: `*` is `[^/]*`, anchored at both ends, bytes.
+	fn reference(pattern: &str) -> regex::bytes::Regex {
+		let body = pattern.split('*').map(|part| part.bytes().map(|b| format!("\\x{b:02X}")).collect::<String>()).collect::<Vec<_>>().join("[^/]*");
+		RegexBuilder::new(&format!("^{body}$")).unicode(false).dot_matches_new_line(true).build().unwrap()
+	}
+
+	#[test]
+	fn glob_cases() {
+		let cases: [(&str, &str, bool); 12] = [
+			("/a/b/*.php", "/a/b/x.php", true),
+			("/a/b/*.php", "/a/b/c/x.php", false),
+			("/a/*/c/*.tpl", "/a/b/c/x.tpl", true),
+			("/a/*/c/*.tpl", "/a/b/d/c/x.tpl", false),
+			("/a/b.php", "/a/b.php", true),
+			("/a/b.php", "/a/b.phpx", false),
+			("*", "abc", true),
+			("*", "a/c", false),
+			("a**b", "ab", true),
+			("a*b*b", "abb", true),
+			("a*b*b", "ab", false),
+			("/x/*日本*.tpl", "/x/日本語日本.tpl", true),
+		];
+		for (pattern, path, want) in cases {
+			assert_eq!(Glob::new(pattern).is_match(path.as_bytes()), want, "{pattern} {path}");
+			assert_eq!(reference(pattern).is_match(path.as_bytes()), want, "reference {pattern} {path}");
+		}
+	}
+
+	/// The matcher gives what the regex gave, on many small random patterns and paths.
+	#[test]
+	fn glob_matches_the_regex() {
+		let alphabet = [b'a', b'b', b'/', b'*', b'.'];
+		let mut state = 0x2545F4914F6CDD1Du64;
+		let mut next = || {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			state
+		};
+		for _ in 0..20000 {
+			let pattern: String = (0..(next() % 7)).map(|_| alphabet[(next() % 5) as usize] as char).collect();
+			let path: String = (0..(next() % 9)).map(|_| alphabet[(next() % 4) as usize] as char).collect();
+			assert_eq!(Glob::new(&pattern).is_match(path.as_bytes()), reference(&pattern).is_match(path.as_bytes()), "{pattern:?} {path:?}");
+		}
 	}
 }
