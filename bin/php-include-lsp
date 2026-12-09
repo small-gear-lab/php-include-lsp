@@ -19,12 +19,13 @@ Config directory: $CLAUDE_PLUGIN_ROOT (set by Claude Code) or ~/.config/php-incl
 The Intelephense binary: $INTELEPHENSE_BIN, else `intelephense` on PATH.
 Node memory limit: --max-old-space-size=4096 per process unless NODE_OPTIONS is set.
 """
-import copy, json, os, re, shutil, subprocess, sys, threading
+import copy, json, os, re, shutil, subprocess, sys, threading, time
 from urllib.parse import unquote, urlparse, quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inject  # resolves constants in include expressions with the per-repository mapping file (.intelephense-inject.json)
-import index as incindex  # reverse include index and variable scope inheritance across includes
+import index as incindex  # scope parsing (the reverse include index itself lives in the resident daemon)
+import daemon_client  # the resident daemon owns the reverse include index and keeps it current
 
 ROOT = os.environ.get('CLAUDE_PLUGIN_ROOT') or os.path.expanduser('~/.config/php-include-lsp')
 INTELEPHENSE = os.environ.get('INTELEPHENSE_BIN') or shutil.which('intelephense') or 'intelephense'
@@ -136,41 +137,65 @@ def main():
             extra.append(d)
         return p + extra
 
-    # ---- reverse include index and variable scope inheritance ----
-    indexes = {}        # repository root -> index.Index
-    index_lock = threading.Lock()
+    # ---- reverse include index and variable scope inheritance (the index lives in the resident daemon) ----
     open_docs = {}      # uri -> path
     pub_seq = {}        # uri -> number of publishes (so that a stale computation cannot overwrite a newer one)
-    plain_parse = {}    # for files without a mapping file: path -> (mtime, result of scope.parse)
+    plain_parse = {}    # path -> (mtime, result of scope.parse), to tell the global scope from function scopes while the index is not ready
+    waiting = set()     # repository roots whose readiness is being awaited
+    warned = []
 
     def path_of(uri):
         u = urlparse(uri)
         return unquote(u.path) if u.scheme == 'file' else None
 
-    def index_for(path):
-        if not INHERIT or not path:
-            return None
-        found = inject.find_config(path)
-        if not found:
-            return None
-        root = found[0]
-        with index_lock:
-            ix = indexes.get(root)
-            if ix is None:
-                ix = indexes[root] = incindex.Index(root)
-                threading.Thread(target=build_index, args=(ix,), daemon=True).start()
-            return ix
-
-    def build_index(ix):
+    def ask(method, params, timeout=30):
+        """A request to the daemon; None when it cannot be reached."""
         try:
-            ix.build()
+            return daemon_client.call(method, params, timeout)
         except Exception as e:
-            sys.stderr.write(f'php-include-lsp: failed to build the include index: {e}\n')
-            ix.ready.set()
-        with state:  # re-publish the diagnostics of open files now that the index is ready
-            for uri, p in list(open_docs.items()):
-                if p.startswith(ix.root + os.sep) and uri in diag_primary:
-                    publish(uri)
+            if not warned:
+                warned.append(1)
+                sys.stderr.write(f'php-include-lsp: the daemon is not available: {e}\n')
+            return None
+
+    def await_ready(root):
+        """Wait in the background until the daemon has indexed the repository, then re-publish the open files' diagnostics."""
+        with state:
+            if root in waiting:
+                return
+            waiting.add(root)
+        def work():
+            try:
+                while True:
+                    r = ask('wait', {'root': root, 'timeout': 60}, 90)
+                    if r is None or r.get('ready') or not r.get('indexed'):
+                        break
+            finally:
+                with state:
+                    waiting.discard(root)
+                    for uri, p in list(open_docs.items()):
+                        if p.startswith(root + os.sep) and uri in diag_primary:
+                            publish(uri)
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_workspace(params):
+        """At `initialize`: have the daemon start indexing the workspace folders, before any file is opened."""
+        folders = []
+        for f in (params.get('workspaceFolders') or []):
+            folders.append(path_of(f.get('uri', '')))
+        folders.append(path_of(params.get('rootUri') or '') or params.get('rootPath'))
+        def work():
+            for folder in dict.fromkeys(f for f in folders if f):
+                r = ask('open', {'folder': folder})
+                for root in (r or {}).get('roots', []):
+                    await_ready(root)
+        threading.Thread(target=work, daemon=True).start()
+
+    def heartbeat():
+        """Keep the daemon from exiting as idle while this proxy is alive."""
+        while True:
+            time.sleep(300)
+            ask('ping', {}, 10)
 
     def in_global_scope(path, line):
         try:
@@ -188,8 +213,11 @@ def main():
         path = path_of(uri)
         if not path:
             return diags
-        ix = index_for(path)
-        ready = ix is not None and ix.ready.is_set()
+        probe = ask('includers', {'path': path}) if INHERIT else None
+        ready = bool(probe and probe.get('ready'))
+        if probe and probe.get('indexed') and not ready and probe.get('root'):
+            await_ready(probe['root'])  # provisional now; re-published when the daemon has built the index
+        root = (probe or {}).get('root')
         out = []
         for d in diags:
             if d.get('code') == 'P1008':
@@ -199,27 +227,28 @@ def main():
                     if in_global_scope(path, line):
                         continue  # until the index is ready (or without a mapping file), stay silent about the global scope, like "local"
                 elif m:
-                    kind, info = ix.classify(path, line, m.group(1))
+                    r = ask('classify', {'path': path, 'line': line, 'name': m.group(1)})
+                    kind, info = (r['kind'], r['info']) if r and r.get('ready') else ('drop', None)
                     if kind == 'drop':
                         continue
                     d = dict(d)
                     if kind == 'inherited':
                         d['severity'] = 4
-                        d['message'] += f'  [defined via include flow: {os.path.relpath(info[0], ix.root)}:{info[1] + 1}]'
+                        d['message'] += f'  [defined via include flow: {os.path.relpath(info[0], root)}:{info[1] + 1}]'
                     elif kind == 'maybe':
                         d['severity'] = 4
-                        d['message'] += f'  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {os.path.relpath(info[0], ix.root)}:{info[1] + 1}]'
+                        d['message'] += f'  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {os.path.relpath(info[0], root)}:{info[1] + 1}]'
                     elif kind == 'missing':
                         d['message'] += f'  [not defined in any of the {info} includers]'
             out.append(d)
         if ready:
-            refs = ix.includers_of(path)
+            refs = probe['includers']
             if refs:
                 def fmt(rs):
-                    shown = ', '.join(f'{os.path.relpath(r.src, ix.root)}:{r.inc.line + 1}' for r in rs[:5])
+                    shown = ', '.join(f"{os.path.relpath(r['src'], root)}:{r['line'] + 1}" for r in rs[:5])
                     return shown + (f' and {len(rs) - 5} more' if len(rs) > 5 else '')
-                sure = [r for r in refs if r.label != 'fuzzy']
-                maybe = [r for r in refs if r.label == 'fuzzy']
+                sure = [r for r in refs if r['label'] != 'fuzzy']
+                maybe = [r for r in refs if r['label'] == 'fuzzy']
                 parts = []
                 if sure:
                     parts.append(f'Included by {len(sure)} file(s): {fmt(sure)}')
@@ -262,21 +291,20 @@ def main():
             if pos['line'] != 0 or pos['character'] != 0:
                 return False
             path = path_of(params['textDocument']['uri'])
-            ix = index_for(path)
-            if ix is None:
+            if not path or not inject.find_config(path):
                 return False
         except Exception:
             return False
         def work():
             try:
-                ix.ready.wait(120)
-                ix.sync()
-                refs = ix.includers_of(path)
+                r = ask('wait', {'path': path, 'timeout': 120}, 130)
+                r = ask('includers', {'path': path}) if r and r.get('ready') else None
+                refs = (r or {}).get('includers') or []
                 # An LSP location has no label: return the sure includers (exact / candidate); the fuzzy ones (dynamic
                 # includes) only when there is nothing else. The hint diagnostic on line 1 always tells them apart.
-                refs = [r for r in refs if r.label != 'fuzzy'] or refs
-                locs = [{'uri': 'file://' + quote(r.src), 'range': {'start': {'line': r.inc.line, 'character': r.inc.col}, 'end': {'line': r.inc.line, 'character': r.inc.end}}}
-                        for r in refs]
+                refs = [x for x in refs if x['label'] != 'fuzzy'] or refs
+                locs = [{'uri': 'file://' + quote(x['src']), 'range': {'start': {'line': x['line'], 'character': x['col']}, 'end': {'line': x['line'], 'character': x['end']}}}
+                        for x in refs]
                 if locs:
                     notify_client({'jsonrpc': '2.0', 'id': msg['id'], 'result': locs})
                 else:
@@ -298,9 +326,7 @@ def main():
                 return
             if method == 'textDocument/didOpen':
                 open_docs[uri] = path
-            ix = index_for(path)
-            if ix is not None and ix.ready.is_set():
-                ix.update(path)
+            ask('track', {'path': path})
         except Exception as e:
             sys.stderr.write(f'php-include-lsp: failed to update the index: {e}\n')
 
@@ -342,6 +368,8 @@ def main():
             method = msg.get('method')
             if method == 'initialize':
                 primary.send_bytes(body)
+                if INHERIT:
+                    open_workspace(msg.get('params') or {})
                 if secondary:
                     m2 = copy.deepcopy(msg)
                     opts = (m2.setdefault('params', {}).setdefault('initializationOptions', None) or {})
@@ -411,6 +439,8 @@ def main():
             # the secondary's responses and progress notifications are dropped
 
     threading.Thread(target=client_to_servers, daemon=True).start()
+    if INHERIT:
+        threading.Thread(target=heartbeat, daemon=True).start()
     if secondary:
         threading.Thread(target=secondary_loop, daemon=True).start()
     primary_to_client()

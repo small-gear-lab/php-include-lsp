@@ -25,6 +25,7 @@ Everything else is passed through to Intelephense untouched.
 - `bin/php-include-lsp-init`: generates the mapping file of a repository from its `define()` calls
 - `bin/inject.py`: the mapping file and the include expression resolver
 - `bin/index.py`: the reverse include index and variable scope inheritance
+- `bin/daemon.py`, `bin/daemon_client.py`: the resident daemon that owns the indexes, and the client that starts it on demand
 - `bin/scope_ts.py`: the same extraction (variable definitions, scopes, include statements) from the tree-sitter syntax tree
 - `bin/scope.py`: a small regex lexer with the same output, used when tree-sitter is not installed
 - `test/`: `scope_test.py` (no dependencies), `diag.py` (diagnostic counts per code), `smoke.py` (LSP smoke test)
@@ -124,10 +125,26 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
   than 300 includers (a shared part).
 - Turn it off with `"scopeInheritance": {"enabled": false}` in `proxy.json`.
 
+## The resident daemon
+
+The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end.
+
+- The proxy starts it on demand (`bin/daemon.py`, detached) and, at `initialize`, tells it the workspace folders. The daemon looks for
+  the mapping file at or above each folder, else directly below it (up to 10 repositories), and builds the include edges and parses
+  every file's variable definitions in the background. Diagnostics stay provisional (global-scope "undefined variable" hidden) and
+  are re-published when the edges are ready, so a request only reads the finished index.
+- A watcher thread re-reads files whose mtime changed every 3 s and lists the repository for new or removed files every 30 s
+  (`PHP_INCLUDE_LSP_POLL` changes the interval). The proxy also reports saved files to the daemon.
+- Protocol: one JSON object per line over a Unix socket (`$XDG_RUNTIME_DIR/php-include-lsp/daemon.sock`, mode 0600); see the
+  docstring of `bin/daemon.py`. Log: `daemon.log` next to the socket.
+- The daemon exits after 15 minutes without a request (`PHP_INCLUDE_LSP_IDLE`; the proxy pings it while it is alive), and a client
+  replaces a daemon that was started from older code.
+
 ## Tests
 
 ```
 test/scope_test.py                       # lexer and inheritance, no dependencies
+test/daemon_test.py                      # daemon: background build, watcher, replacement, idle exit
 test/diag.py <root> <file>...            # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)
 test/smoke.py <root> <file> <line> <col> <symbol>
 ```

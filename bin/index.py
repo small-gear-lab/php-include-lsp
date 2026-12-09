@@ -68,7 +68,9 @@ class Index:
         self.parsed = {}   # path -> (mtime_ns, result of scope.parse)
         self.incs = {}     # path -> (mtime_ns, [Inc])
         self.globs = {}    # pattern -> [matching files] (cleared on every update)
-        self.ready = threading.Event()
+        self.mtimes = {}   # path -> mtime_ns when the file was last read (for the watcher)
+        self.ready = threading.Event()       # include edges are indexed
+        self.parsed_all = threading.Event()  # variable definitions of every file are parsed
 
     # ---- build and update ----
     def list_files(self):
@@ -86,10 +88,37 @@ class Index:
             out += [os.path.join(d, f) for f in fs if f.endswith(('.php', '.tpl', '.inc', '.phtml'))]
         return out
 
-    def build(self):
-        for p in self.list_files():
+    def build(self, parse_all=False):
+        files = self.list_files()
+        for p in files:
             self.update(p)
         self.ready.set()
+        if parse_all:  # a request then only reads the finished index
+            for p in files:
+                self.get_parse(p)
+            self.parsed_all.set()
+
+    def poll(self, relist=False):
+        """Watcher step: re-read the files whose mtime changed or that are gone; with relist, also pick up new files.
+        -> number of files touched."""
+        n = 0
+        for p, mt in list(self.mtimes.items()):
+            try:
+                cur = os.stat(p).st_mtime_ns
+            except OSError:
+                cur = None
+            if cur != mt:
+                self.update(p); n += 1
+                if self.parsed_all.is_set() and cur is not None:
+                    self.get_parse(p)
+        if relist:
+            known = set(self.mtimes)
+            files = set(self.list_files())
+            for p in files - known:
+                self.update(p); n += 1
+                if self.parsed_all.is_set():
+                    self.get_parse(p)
+        return n
 
     def _scan(self, path):
         try:
@@ -115,8 +144,16 @@ class Index:
 
     def update(self, path):
         """Re-read path and replace its entries in the index (remove them if the file is gone)."""
+        try:
+            mt = os.stat(path).st_mtime_ns
+        except OSError:
+            mt = None
         outs = self._scan(path)
         with self.lock:
+            if mt is None or outs is None:
+                self.mtimes.pop(path, None)
+            else:
+                self.mtimes[path] = mt
             for _, _, _, exact, _ in self.out.get(path, ()):
                 for t, _ in exact:
                     self.inc.get(t, set()).discard(path)
