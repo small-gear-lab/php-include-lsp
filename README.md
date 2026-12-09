@@ -1,57 +1,130 @@
 # php-include-lsp
 
-A front-end for [Intelephense](https://intelephense.com/) that understands `include` / `require`, for legacy PHP codebases that
-pull files together with include expressions built from constants (`include ROOT_PATH . 'check.php'`), where the constants are
-defined dynamically (for example, to production paths that do not exist on a developer machine).
+A front-end for [Intelephense](https://intelephense.com/) that understands `include` / `require`, for legacy PHP codebases that pull
+files together with include expressions built from constants (`include ROOT_PATH . 'check.php'`), where the constants are defined
+dynamically (for example, to production paths that do not exist on a developer machine).
+
+It is written in Rust, and it is made of a few small programs that share one resident index of the repository:
+
+```
+ editor / Claude Code ──LSP──►  php-include-lsp lsp ──────────────►  Intelephense (primary: PHP 8.x)
+                                  │  (the LSP proxy)  └────────────►  Intelephense (secondary: PHP 7.2, diagnostics only)
+                                  │
+ Claude Code / Codex ─MCP──►  php-include-lsp mcp   ─┐
+ Codex ───────────────MCP──►  php-include-lsp lsp-mcp │  a Unix socket, one JSON object per line
+ Neovim (Lua client) ─────────────────────────────────┤
+                                                       ▼
+                                             php-include-daemon   the reverse include index of every repository,
+                                             (resident, started on demand)   built in the background and kept current
+```
 
 What it adds on top of a plain Intelephense:
 
 - **Constant resolution in include expressions.** A per-repository mapping file turns `ROOT_PATH . 'x.php'` into a real path, so
-  go-to-definition works on include statements. Variables in the expression become globs and list every matching file.
-- **A reverse include index.** Built in the background for the whole repository: "which files include this file?"
+  go to definition works on include statements. A variable in the expression becomes a glob and lists every matching file.
+- **A reverse include index.** "Which files include this file?", for the whole repository, built in the background in about a
+  second (see [Performance](#performance)).
 - **Variable scope inheritance across includes.** An included file shares the variable scope of the include statement, but
   Intelephense analyses files one by one, so every variable a template inherits is reported as undefined. The proxy sorts those
   diagnostics by the include flow.
-- **Two PHP versions at once.** Intelephense reports diagnostics for one PHP version only; the proxy runs two processes
-  (for example 8.4 and 7.2) and merges the diagnostics, labelling the ones that appear only for the older version.
+- **Two PHP versions at once.** Intelephense reports diagnostics for one PHP version only; the proxy runs two processes (for
+  example 8.x and 7.2) and merges the diagnostics, labelling the ones that appear only for the older version.
 - **Configuration requests.** Some LSP clients (Claude Code) do not answer `workspace/configuration`, which Intelephense uses to
   receive settings such as `files.associations`; the proxy answers them from the `settings` of `.lsp.json`.
+- **MCP tools** for clients that work through tools: the include index (`who_includes`, `resolve_include`, `variable_origin`,
+  `include_tree`) and, for clients without LSP support such as Codex, definitions, references, hover and diagnostics.
 
 Everything else is passed through to Intelephense untouched.
 
-## Layout
+## Contents
 
-- `crates/php-include-lsp`: the one binary, `php-include-lsp {lsp|mcp|daemon|ensure|init|lsp-mcp}` (without a subcommand: `lsp`, the LSP proxy:
-  it starts Intelephense, answers configuration requests, runs the second version, and asks the daemon). There is no wrapper
-  script: `.lsp.json` and `.mcp.json` name `target/release/php-include-lsp` itself. `init` generates the mapping file of a repository
-  from its `define()` calls.
-- `reference/`: the Python code that the crates were ported from (`inject.py`, `index.py`, `scope_ts.py`, `scope.py`). It is no longer
-  run by anything; the `test/*_parity.py` scripts use it as the reference that the Rust output is compared with.
-- `crates/`: the Rust workspace (`cargo build --release`). Each part is a port that was checked against the Python code in `reference/`
-  on a real repository (`test/*_parity.py` next to the crate's `*_scan` / `*_probe` tool):
-  - `include-resolver` (port of `inject.py`), `php-scope` (port of `scope_ts.py`), `include-index` (port of `index.py`: the reverse
-    index, the variable flow, the include trees; the syntax trees are read on several threads, each file once, the biggest first)
-  - `include-daemon` (`php-include-daemon`): the resident daemon, see below
-  - `include-client`: the client of the daemon (starts it on demand, replaces an outdated one); `include-mcp` (`php-include-mcp`): the MCP server
-    that exposes the index as tools, see "MCP server" (a port of the Python `mcp_server.py`, which is gone)
-  - `lsp-client` and `lsp-mcp` (`php-lsp-mcp`): the MCP adapter for clients without LSP support (Codex), see below
-- `test/`: the tests (see "Tests"); `daemon_client.py` there is a small client of the daemon for them
+- [Install](#install) · [Quick start](#quick-start) · [Configuration](#configuration)
+- [The mapping file](#the-mapping-file) · [What the LSP proxy does](#what-the-lsp-proxy-does)
+- [MCP: the include index](#mcp-the-include-index) · [MCP: LSP for Codex](#mcp-lsp-for-codex) · [Editor clients (Neovim)](#editor-clients-neovim)
+- [The resident daemon](#the-resident-daemon) · [Performance](#performance)
+- [Development](#development) · [Tests](#tests) · [Troubleshooting](#troubleshooting)
 
-Requires a Rust toolchain (`cargo build --release` builds every binary into `target/release/`) and the `intelephense` npm package (a
-Premium licence key is optional; it enables the paid features). Python 3.9+ is needed only by the tests and by `reference/`; the
-reference reads variable scopes with tree-sitter-php, which is installed with:
+## Install
 
-```
-pip install --target lib -r requirements.txt     # run in the repository root; lib/ is git-ignored and found automatically
+Requirements: a Rust toolchain (1.89 or later, edition 2024) and the `intelephense` npm package (a Premium licence key is optional;
+it enables the paid features: implementation, declaration and type definition, rename).
+
+```sh
+cargo build --release
 ```
 
-## Setup
+This puts every program into `target/release/`:
+
+| binary | what it is |
+|---|---|
+| `php-include-lsp` | the entry point: `lsp` (the default), `mcp`, `daemon`, `ensure`, `init`, `lsp-mcp` |
+| `php-include-daemon` | the resident daemon that owns the indexes (started on demand) |
+| `php-include-mcp` | the MCP server for the include index (started by `php-include-lsp mcp`) |
+| `php-lsp-mcp` | the read-only MCP adapter for an LSP server (started by `php-include-lsp lsp-mcp`) |
+
+`mcp`, `daemon` and `lsp-mcp` start the binary that sits next to `php-include-lsp`, so keep them in the same directory. There is no
+wrapper script: the configuration below names `target/release/php-include-lsp` itself. Rebuild after a `git pull`; a running daemon
+from an older build is replaced by the next client that talks to it.
+
+```
+php-include-lsp [lsp] [args]          the LSP proxy (stdio); args go to Intelephense, for example --stdio
+php-include-lsp mcp                   the MCP server for the include index (stdio)
+php-include-lsp lsp-mcp --workspace DIR [args]   the MCP adapter for an LSP server (stdio)
+php-include-lsp daemon                run the daemon in the foreground (normally it is started on demand)
+php-include-lsp ensure                make sure an up-to-date daemon is running (for editor clients)
+php-include-lsp init --root-const NAME ...       generate the mapping file of a repository
+```
+
+## Quick start
+
+1. **Write the mapping file** at the root of the repository (see [The mapping file](#the-mapping-file)); `init` generates it from the
+   repository's own `define()` calls and keeps it out of git:
+
+   ```sh
+   php-include-lsp init --root-const ROOT_PATH [--root-const PRODUCT_ROOT_PATH] /path/to/repository
+   ```
+
+2. **Register the LSP proxy and the MCP server** in a Claude Code plugin (a directory with `.lsp.json` and `.mcp.json`).
+   `.lsp.json`:
+
+   ```json
+   {
+     "intelephense": {
+       "command": "/path/to/php-include-lsp/target/release/php-include-lsp",
+       "args": ["--stdio"],
+       "extensionToLanguage": { ".php": "php", ".tpl": "php", ".phtml": "php", ".inc": "php" },
+       "initializationOptions": { "licenceKey": "/path/to/licence.txt", "storagePath": "/path/to/index-cache" },
+       "settings": { "intelephense": { "environment": { "phpVersion": "8.4.0" } } },
+       "startupTimeout": 120000,
+       "requestTimeout": 120000
+     }
+   }
+   ```
+
+   `.mcp.json`:
+
+   ```json
+   { "mcpServers": { "php-include": { "command": "/path/to/php-include-lsp/target/release/php-include-lsp", "args": ["mcp"] } } }
+   ```
+
+   Optionally add `proxy.json` next to `.lsp.json` (see [Configuration](#configuration)). Then reload the plugins in Claude Code.
+
+3. **Try it.** Open a PHP or template file of the repository: "undefined variable" diagnostics of included templates are sorted by the
+   include flow, and go to definition works on an `include` line. `findReferences` at line 1, column 1 of a file lists the files that
+   include it. Ask the MCP tools, for example `who_includes` on a shared template.
+
+For Codex, see [MCP: LSP for Codex](#mcp-lsp-for-codex); for Neovim, see [Editor clients](#editor-clients-neovim).
+
+## Configuration
 
 The proxy reads its configuration from `$CLAUDE_PLUGIN_ROOT` (set by Claude Code) or `~/.config/php-include-lsp/`:
 
-- `.lsp.json`: one server entry whose `command` is `target/release/php-include-lsp` (with the argument `--stdio`); `initializationOptions` (licence key or path to a
-  file holding it, `storagePath`), `settings` (the `intelephense.*` settings), `env` (for example `INTELEPHENSE_BIN`)
-- `proxy.json` (optional):
+- **`.lsp.json`**: one server entry. `command` is the binary and `args` is `["--stdio"]`; `initializationOptions` has the licence key
+  (the key itself or the path of a file that holds it) and `storagePath`, the directory of the Intelephense index;
+  `settings` are the `intelephense.*` settings, which the proxy hands to Intelephense when it asks (see
+  [What the LSP proxy does](#what-the-lsp-proxy-does)); `env` is passed by Claude Code (for example `INTELEPHENSE_BIN`).
+- **`proxy.json`** (optional):
+
   ```json
   {
     "secondary": { "enabled": true, "phpVersion": "7.2.0", "storageSuffix": "-php72", "labelPrefix": "[PHP 7.2] " },
@@ -59,31 +132,27 @@ The proxy reads its configuration from `$CLAUDE_PLUGIN_ROOT` (set by Claude Code
   }
   ```
 
-The Intelephense binary is `$INTELEPHENSE_BIN`, or `intelephense` on `PATH`.
+  `secondary` runs a second Intelephense for another PHP version (off when absent). `scopeInheritance` turns the include flow on
+  (the default) or off; when it is off, Intelephense runs with the settings of `.lsp.json` as they are.
 
-## Codex (MCP adapter)
+Environment variables:
 
-Codex has no LSP support, so `crates/lsp-mcp` (a Rust workspace; `php-lsp-mcp`) turns the proxy into a read-only MCP server with the tools
-`references`, `definition`, `hover`, `document_symbols`, `workspace_symbol` and `diagnostics`. It opens only the files a call asks
-about (a generic LSP-to-MCP bridge opened every file of the workspace, and the language server died). `references` takes a symbol
-name, or a position; a position of line 1, column 1 returns the files that include that file.
-
-```sh
-cargo build --release          # target/release/php-lsp-mcp
-codex mcp add php-lsp --env CLAUDE_PLUGIN_ROOT=<dir with .lsp.json> -- \
-  /path/to/target/release/php-include-lsp lsp-mcp --workspace <repository>/webroot
-```
-
-`lsp-mcp` fills in `INTELEPHENSE_BIN` / `PATH`, the licence file (`~/.config/intelephense/licence.txt`) and a separate index
-directory (`~/.cache/php-lsp-mcp`, so that it does not collide with another Intelephense). `CLAUDE_PLUGIN_ROOT` is still needed: the proxy
-reads `.lsp.json` and `proxy.json` from it.
-
-The include index tools (`who_includes`, `include_tree`, ...) are a separate MCP server: `php-include-lsp mcp`.
+| variable | meaning | default |
+|---|---|---|
+| `CLAUDE_PLUGIN_ROOT` | the directory with `.lsp.json` and `proxy.json` | `~/.config/php-include-lsp` |
+| `INTELEPHENSE_BIN` | the Intelephense binary | `intelephense` on `PATH` |
+| `NODE_OPTIONS` | Node options of each Intelephense process | `--max-old-space-size=4096` when unset |
+| `XDG_RUNTIME_DIR` | where the daemon's socket and log live (`php-include-lsp/daemon.sock`, `daemon.log`) | `/tmp/php-include-lsp-<uid>-run` |
+| `PHP_INCLUDE_DAEMON_BIN` | the daemon binary a client starts | `php-include-daemon` next to the running binary |
+| `PHP_INCLUDE_LSP_IDLE` | seconds without a request before the daemon exits | `900` |
+| `PHP_INCLUDE_LSP_POLL` | seconds between the daemon's checks for changed files | `3` |
+| `PHP_INCLUDE_LSP_READY_WAIT` | seconds an MCP tool call waits for an index that is being built | `20` |
+| `PHP_INCLUDE_LSP_BUILD_DELAY_MS` | slows the build down, per batch of files (for tests) | off |
 
 ## The mapping file
 
 `include ROOT_PATH . 'check.php'` cannot be followed unless `ROOT_PATH` is known. Put `.intelephense-inject.json` at the root of the
-repository (keep it out of git):
+repository (keep it out of git; `init` adds it to `.git/info/exclude`):
 
 ```json
 {
@@ -99,39 +168,34 @@ repository (keep it out of git):
   `Class::method(` and `->method(` are skipped (nesting is fine) and the expression inside is read. When a wrapper call contains
   `match`, files obtained by replacing the first occurrence of each `[from, to]` pair are added as candidates if they exist
   (here, a mobile template).
-- Relative literal paths (`include '../src/config.php'`) resolve against the directory of the file, with or without a mapping file.
-- A variable in the expression (`{$x}`, `. $x .`) becomes `*` and every existing file that matches is returned. More than 30 matches
-  means the target is too vague and nothing is returned.
+- Relative literal paths (`include '../src/config.php'`) and `__DIR__`, `__FILE__`, `dirname(...)` resolve against the file itself,
+  with or without a mapping file.
+- A variable in the expression (`{$x}`, `. $x .`) becomes `*` and every existing file that matches is returned. More than 30
+  matches means the target is too vague and nothing is returned.
 
-Generate the file from the repository's own `define()` calls:
+`php-include-lsp init --root-const NAME [--root-const NAME ...] [--config-pattern REGEX] [repository]` generates the file from the
+repository's own `define()` calls. The main web root is the parent of the `src` directory of the shallowest config file that defines
+a root constant (`--config-pattern` finds those files; the default is `(^|/)src/[^/]*config[^/]*\.php$`). Root constants map to the
+main web root, and `define('X_PATH', ROOT_PATH . 'relative/')` chains are resolved over several passes. Definitions that differ from
+the main one and live in another web root go to `scopes`. Only defines that contain at least one constant are kept, so literals
+such as keys and addresses never end up in the file. A hand-written `wrappers` section is kept (with its key order), and the file is
+appended to `.git/info/exclude`.
 
-```
-php-include-lsp init --root-const ROOT_PATH [--root-const PRODUCT_ROOT_PATH] [--config-pattern REGEX] [repository]
-```
+## What the LSP proxy does
 
-It finds the config file that defines the root constant, maps `define('X_PATH', ROOT_PATH . 'relative/')` chains, puts differing
-definitions in other web roots into `scopes`, keeps a hand-written `wrappers` section, and appends the file to `.git/info/exclude`.
-Only defines that contain at least one constant are kept, so literals such as keys and addresses never end up in the file.
+`php-include-lsp` (the `lsp` subcommand) sits between the client and Intelephense:
 
-## Go to definition
-
-On an include/require expression, `textDocument/definition` is answered by the proxy with every resolved file (several when
-variables became globs). Anywhere else, the request goes to Intelephense.
-
-## Reverse index and scope inheritance
-
-For a repository with a mapping file, the proxy reads every include in the background after start-up and builds the reverse index
-(about 6 seconds for 14,000 files). The index is updated when files are opened, changed or saved.
-
-LSP clients such as Claude Code cannot call custom requests, so the index is exposed through standard features:
-
-- **Edge labels.** `exact`: an include without variables. `candidate`: a same-named file found through a wrapper's `alternates`.
-  `fuzzy`: an include with variables; it is kept as a glob pattern and matched lazily when a reverse lookup arrives, so files added
-  later are picked up without re-scanning and a pattern with many matches does not blow up the index.
+- **Configuration requests** from Intelephense (`workspace/configuration`) are answered from `settings` of `.lsp.json`, for each
+  of the two processes with its own settings.
+- **Two PHP versions.** The primary answers every request and reports diagnostics for its PHP version. The secondary (`proxy.json`)
+  receives only file open, change and close notifications and returns only diagnostics: those identical to the primary's (same
+  range and code) are dropped, the rest get the label prefix and are merged into the primary's.
+- **Go to definition on an include statement** is answered with every resolved file (several when variables became globs).
+  Anywhere else the request goes to Intelephense.
+- **findReferences at line 1, column 1** of a file returns the include statements that include it: exact and candidate ones, or the
+  fuzzy ones when there is nothing else (an LSP location cannot carry a label). The normal search runs when there are none.
 - **Includers hint**: line 1 of an included file gets a hint diagnostic, "Included by N file(s): a.php:12, ...; possibly by M more
   through dynamic includes: ..." (exact and candidate first, fuzzy separately).
-- **findReferences at line 1, column 1** of a file returns the include statements that include it: exact and candidate ones, or
-  the fuzzy ones when there is nothing else (an LSP location cannot carry a label). The normal search runs when there are none.
 - **Variable inheritance.** Intelephense runs with `undefinedVariables: "on"` (`"local"` never reports global-scope variables) and
   each "undefined variable" diagnostic (P1008) is sorted by the include flow:
 
@@ -143,76 +207,185 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
   | no includers, or an include with an unknown target is part of the flow | dropped (as with `undefinedVariables: "local"`) |
   | inside a function | Intelephense's verdict (includes inside the function are inherited) |
 
-- Variable definitions are read by `php-scope` (tree-sitter-php): assignments, `foreach`, `global`/`static`, parameters, `list()`, `catch`, and
-  variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a diagnostic.
-- Limits, by design (the goal is to hide false positives, not to analyse control flow):
-  - a definition is found by the first path that has one (it does not say which definition applies), and one path is enough:
-    "defined" does not mean every includer defines it
-  - include statements are read line by line, so an include whose expression spans several lines is not followed
-  - the daemon reads files from disk, so changes in an unsaved editor buffer are not reflected until it is saved
-  - a fuzzy lookup scans every pattern, so its cost grows with the number of dynamic includes (a few ms for about 1,600 patterns)
-- Conditional includes and execution order are not considered (only line order). A pattern with several matches counts a definition
-  in any of the first 5. A pattern that matches more than 30 files, or none, makes the flow unknown, and so does a file with more
-  than 300 includers (a shared part).
-- Turn it off with `"scopeInheritance": {"enabled": false}` in `proxy.json`.
+- **Index updates**: opened, changed and saved files are reported to the daemon (`track`); a closed file is only forgotten by the proxy.
+- Everything else (requests, responses, notifications) passes through unchanged. stdout is reserved for the LSP protocol; logs go
+  to stderr.
 
-## MCP server
+### Edge labels and limits
 
-`php-include-lsp mcp` runs `php-include-mcp` (Rust, `cargo build --release`), a stdio MCP server that asks the resident daemon, so the
-index is shared with the LSP proxy. Run it from the repository (it starts indexing its working directory right away). Tools (lines
-are 1-based):
+- **Edge labels.** `exact`: an include without variables. `candidate`: a same-named file found through a wrapper's `alternates`.
+  `fuzzy`: an include with variables; it is kept as a glob pattern and matched when a reverse lookup arrives, so files added later
+  are picked up without re-scanning and a pattern with many matches does not blow up the index.
+- Variable definitions are read from the syntax tree (tree-sitter-php): assignments, `foreach`, `global`/`static`, parameters,
+  `list()`, `catch`, and variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a
+  diagnostic: the goal is to hide false positives, not to analyse control flow.
+- A definition is found by the first path that has one (it does not say which definition applies), and one path is enough:
+  "defined" does not mean every includer defines it. Conditional includes and execution order are not considered (only line order).
+- A pattern with several matches counts a definition in any of the first 5. A pattern that matches more than 30 files, or none,
+  makes the flow unknown, and so does a file with more than 300 includers (a shared part).
+- Include statements are read line by line, so an include whose expression spans several lines is not followed.
+- The daemon reads files from disk, so changes in an unsaved editor buffer are not reflected until it is saved.
 
-- `who_includes(file)`: the includers with their label (`exact` / `candidate` / `fuzzy`), file and line
+## MCP: the include index
+
+`php-include-lsp mcp` runs `php-include-mcp`, a stdio MCP server that asks the resident daemon, so the index is shared with the LSP
+proxy. Run it from the repository (it starts indexing its working directory right away). Tools (lines are 1-based, files are
+absolute or relative to the working directory):
+
+- `who_includes(file)`: the includers with their label (`exact` / `candidate` / `fuzzy`), file and line; `(inside a function)` marks an include in a function
 - `resolve_include(file, line)`: the files the include statement(s) on that line point to
-- `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how reliable that path is (exact edges are statically resolved; not a guarantee at run time)
-- `include_tree(file, depth)`: includes and includers as trees
+- `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how reliable that path is (exact
+  edges are statically resolved; that is a statement about the include edges, not a guarantee that the variable is set at run time)
+- `include_tree(file, depth)`: what a file includes and what includes it, as trees (depth 2 by default, at most 5)
 
 A tool call waits up to 20 seconds (`PHP_INCLUDE_LSP_READY_WAIT`) for the index of the file's repository. If the index is still being
-built the answer is **provisional** and ends with a note that says how many files have been read.
+built the answer is **provisional**: it is made of the files read so far and ends with a note that says how many. A file without a
+mapping file above it is an error (`no_mapping_file`): create the file with `php-include-lsp init`.
 
-Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude mcp add`:
+## MCP: LSP for Codex
 
-```json
-{"mcpServers": {"php-include": {"command": "/path/to/php-include-lsp/target/release/php-include-lsp", "args": ["mcp"]}}}
+Codex has no LSP support. `php-include-lsp lsp-mcp` runs `php-lsp-mcp`, a read-only MCP server in front of the LSP proxy, with the
+tools `references`, `definition`, `hover`, `document_symbols`, `workspace_symbol` and `diagnostics` (it has no tool that changes a
+file). It opens only the files a call asks about: a generic LSP-to-MCP bridge opens every file of the workspace, and the language
+server dies of it. `references` takes a symbol name, or a position; a position of line 1, column 1 returns the files that include
+that file. The first call waits for the Intelephense index.
+
+```sh
+codex mcp add php-lsp --env CLAUDE_PLUGIN_ROOT=<dir with .lsp.json> -- \
+  /path/to/target/release/php-include-lsp lsp-mcp --workspace <repository>/webroot
+codex mcp add php-include -- /path/to/target/release/php-include-lsp mcp
 ```
+
+`lsp-mcp` fills in what a client such as Codex does not pass: `INTELEPHENSE_BIN` and its directory in `PATH`, the licence file
+(`~/.config/intelephense/licence.txt` when it exists), a separate index directory (`~/.cache/php-lsp-mcp`, so that it does not
+collide with another Intelephense), and `php-include-lsp lsp --stdio` as the language server. `CLAUDE_PLUGIN_ROOT` is still needed: the
+proxy reads `.lsp.json` and `proxy.json` from it. The flags of `php-lsp-mcp` itself are `--workspace`, `--lsp-command`,
+`--storage-path`, `--licence-key` and, after `--`, the arguments of the language server. The workspace is fixed per server; register
+one per repository.
 
 ## Editor clients (Neovim)
 
-An editor that talks to Intelephense directly can still use the index through the daemon. `php-include-lsp ensure` starts (or
-replaces an outdated) daemon, and the `refine` request sorts a list of diagnostics the way the LSP proxy does. A Neovim client
-(`lua/php/includes.lua` in the author's config) uses it from a `textDocument/publishDiagnostics` handler, and adds `:PhpIncluders`
-(a quickfix list of the includers, `[exact]` / `[candidate]` / `[fuzzy]`) and `:PhpVarOrigin`. Intelephense must then run with
-`diagnostics.undefinedVariables = "on"`.
+An editor that talks to Intelephense directly can still use the index through the daemon. `php-include-lsp ensure` starts (or replaces
+an outdated) daemon, and the `refine` request sorts a list of diagnostics the way the LSP proxy does. A Neovim client
+(`lua/php/includes.lua` in the author's config) speaks the daemon's protocol from a `textDocument/publishDiagnostics` handler, and
+adds `:PhpIncluders` (a quickfix list of the includers, `[exact]` / `[candidate]` / `[fuzzy]`) and `:PhpVarOrigin`. Intelephense must
+then run with `diagnostics.undefinedVariables = "on"`.
 
 ## The resident daemon
 
-The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end.
+The index lives in a daemon, not in the LSP proxy, so that it is built once and shared by every front-end (the proxy of every
+editor session, the MCP servers, the Neovim client).
 
-- The proxy starts it on demand (`target/release/php-include-daemon`, detached) and, at `initialize`, tells it the workspace folders.
-  The daemon looks for the mapping file at or above each folder, else directly below it (up to 10 repositories). It builds the
-  include edges (read on several threads, put into the index in batches), then reads the syntax trees in the background.
-- **Answers while the index is being built are provisional.** The daemon answers at once from the files read so far (the file that
-  a request is about is read first), and says so: `meta.provisional` is true and `meta.progress` is `{done, total}`. The LSP proxy
-  keeps the global-scope "undefined variable" diagnostics hidden and re-publishes them when the edges are ready; the MCP tools add a
-  note to their answer. Once the edges are in, nothing is provisional (the syntax trees are read on demand while they are not warm).
-- A watcher thread re-reads files whose mtime changed every 3 s and lists the repository for new or removed files every 30 s
-  (`PHP_INCLUDE_LSP_POLL` changes the interval). The proxy also reports saved files to the daemon.
-- Protocol: one JSON object per line over a Unix socket (`$XDG_RUNTIME_DIR/php-include-lsp/daemon.sock`, mode 0600). A request is
-  `{id, method, params}`; a reply is `{id, ok: true, result, meta}` or `{id, ok: false, error: {code, message}}` (`no_mapping_file`,
-  `bad_request`, `unknown_method`). `meta` is `{root, state: "indexing"|"ready", provisional, progress: {done, total}, warm}`.
-  Methods: `ping`, `open`, `wait`, `track`, `includers`, `classify`, `variable_origin`, `resolve_include`, `include_tree`, `refine`,
-  `shutdown` (see `crates/include-daemon/src/handlers.rs`). Log: `daemon.log` next to the socket.
-- The daemon exits after 15 minutes without a request (`PHP_INCLUDE_LSP_IDLE`; the proxy pings it while it is alive). `ping` reports
-  the protocol number and the modification time of the binary; a client replaces a daemon that has another protocol or was started
-  from an older build. `PHP_INCLUDE_LSP_BUILD_DELAY_MS` slows the build down (for tests).
+**Life cycle.** A client starts the daemon on demand (`php-include-daemon`, detached, in its own session) and tells it the workspace
+folders. The daemon looks for the mapping file at or above each folder, else directly below it (up to 10 repositories). It exits
+after 15 minutes without a request (`PHP_INCLUDE_LSP_IDLE`); the proxy and the MCP server ping it while they are alive. `ping`
+reports the protocol number and the modification time of the binary: a client replaces a daemon that has another protocol or was
+started from an older build.
+
+**The build.** The include edges of every file are read on several threads and put into the index in batches under a short lock. When
+they are all in the index is `ready`; then the syntax trees are read in the background, on several threads, each file once, the
+biggest files first (`warm` when done). A request for a file whose tree is not read yet reads it itself.
+
+**Provisional answers.** Requests are answered while the index is being built. The answer is made of the files read so far (the file
+that a request is about is read first, so its own includes are in the answer), and it says so: `meta.provisional` is true and
+`meta.progress` is `{done, total}`. The LSP proxy keeps the global-scope "undefined variable" diagnostics hidden until the index is ready
+and then publishes them again; the MCP tools add a note to their answer. Once the edges are in, nothing is provisional.
+
+**The watcher.** Every 3 seconds (`PHP_INCLUDE_LSP_POLL`) the daemon re-reads the files whose mtime changed or that are gone, and every
+tenth round also lists the repository for new files. The proxy also reports opened, changed and saved files (`track`).
+
+**Protocol.** One JSON object per line over a Unix socket (`$XDG_RUNTIME_DIR/php-include-lsp/daemon.sock`, mode 0600; the log is
+`daemon.log` next to it). A request is `{id, method, params}`; a reply is `{id, ok: true, result, meta}` or
+`{id, ok: false, error: {code, message}}` with the codes `no_mapping_file`, `bad_request`, `unknown_method`.
+`meta` is `{root, state: "indexing"|"ready", provisional, progress: {done, total}, warm}`.
+
+| method | params | result |
+|---|---|---|
+| `ping` | | `{pid, protocol, binary: {path, mtime_ns}, repos: [{root, state, warm, files, progress}]}` (no `meta`) |
+| `open` | `folder` | `{roots}`: the repositories at, above or directly below the folder; their build starts |
+| `wait` | `path` or `root`, `timeout` (seconds) | `{ready}`: waits until the edges are indexed |
+| `track` | `path` | `{}`: re-reads the file now (an editor buffer was saved or changed) |
+| `includers` | `path` | `{includers: [{src, line, col, end, label, scope}]}`, ordered by label, file and line |
+| `classify` | `path`, `line`, `name` | `{kind, info}`: what the include flow says about an "undefined variable" (`inherited`, `maybe`, `missing`, `drop`, `keep`) |
+| `variable_origin` | `path`, `line`, `name` | `{kind, info}`: `own`, `inherited`, `maybe`, `missing`, `unknown`, `undefined`; `info` is `{file, line}`, or the number of includers for `missing` |
+| `resolve_include` | `path`, `line` | `{includes: [{col, scope, known, vague, targets: [{file, label}]}]}` |
+| `include_tree` | `path`, `depth` | `{tree: {includes, included_by}}`; a node is `{file, label, line, more, children}` |
+| `refine` | `path`, `diagnostics`, `hint` | `{diagnostics}`: P1008 sorted by the include flow, plus the includers hint; works before the index is ready and without a mapping file |
+| `shutdown` | | `{}` |
+
+Lines and columns are 0-based in the protocol. See `crates/include-daemon/src/handlers.rs`.
+
+## Performance
+
+Measured on a repository of about 14,000 PHP and template files, 16 threads:
+
+- the include edges of every file are read and put into the index in about 0.5 to 0.6 seconds;
+- the syntax trees of every file are read in 7 to 10 seconds in the background (about 24 seconds on one thread; all of the time is
+  in tree-sitter);
+- a reverse lookup of a fuzzy include scans every dynamic include pattern: about 0.07 ms per file for about 2,000 patterns.
+
+## Development
+
+`cargo build --release`, `cargo test --workspace`. The crates:
+
+| crate | what it is |
+|---|---|
+| `php-include-lsp` | the entry point and the LSP proxy (`proxy.rs`), and `init` (`init.rs`) |
+| `include-daemon` | the resident daemon: `repo.rs` (the build), `handlers.rs` (the methods and the reply shape), `refine.rs` (the diagnostics) |
+| `include-client` | the client of the daemon: starts it, replaces an outdated one, sends requests; also the protocol number and the runtime directory |
+| `include-index` | the reverse include index, the variable flow (`classify`, `origin`) and the include trees |
+| `include-resolver` | the mapping file and the include expression resolver |
+| `php-scope` | variable scopes, variable definitions and include statements of a PHP file, from its tree-sitter syntax tree |
+| `include-mcp` | the MCP server for the include index (`php-include-mcp`) |
+| `lsp-client`, `lsp-mcp` | a small LSP client that opens files on demand, and the read-only MCP adapter built on it (`php-lsp-mcp`) |
+
+`reference/` holds the Python code that `include-resolver`, `php-scope` and `include-index` were ported from (`inject.py`,
+`scope_ts.py`, `scope.py`, `index.py`). Nothing runs it; the parity scripts use it as the reference that the Rust output is compared
+with. It needs Python 3.9+ and tree-sitter-php:
+
+```sh
+pip install --target lib -r requirements.txt     # in the repository root; lib/ is git-ignored and found automatically
+```
+
+The parity checks print the same lines from the Python code and from a Rust tool, so that the outputs can be diffed:
+
+```sh
+test/inject_parity.py FILE... > py.txt;  target/release/inject_scan FILE... > rs.txt;  diff py.txt rs.txt    # the include statements of lines
+test/scope_parity.py  FILE... > py.txt;  target/release/scope_scan  FILE... > rs.txt;  diff py.txt rs.txt    # scopes, definitions, includes
+test/index_parity.py  ROOT    > py.txt;  target/release/index_probe ROOT     > rs.txt;  diff py.txt rs.txt    # includers, targets, origins, trees
+```
+
+`index_probe` takes `PROBE_THREADS` (the number of threads of the parse, 0 for one per CPU) and `PROBE_PARSE_ONLY`.
 
 ## Tests
 
+```sh
+cargo test --workspace                       # the unit tests (the glob matcher, the layout of init's output, the scope reader, ...)
+test/daemon_test.py                          # the daemon: provisional answers during the build, lookups, watcher, replacement, idle exit
+test/mcp_test.py                             # the MCP server over stdio, including a provisional answer
+test/proxy_test.py <plugin dir> <scenario.json>   # the LSP proxy on a real repository: what it answers itself and what it passes through
+test/diag.py <root> <file>...                # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)
+test/smoke.py <root> <file> <line> <col> <symbol>   # Intelephense through the proxy: licence, indexing, symbol and reference search
+test/scope_test.py, test/inject_test.py      # the reference code
 ```
-test/scope_test.py                       # lexer and inheritance, no dependencies
-test/daemon_test.py                      # daemon: provisional answers during the build, lookups, watcher, replacement, idle exit
-test/mcp_test.py                         # the MCP server over stdio
-test/inject_parity.py / scope_parity.py / index_parity.py   # Python output in the format of the Rust tools (diff them)
-test/diag.py <root> <file>...            # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)
-test/smoke.py <root> <file> <line> <col> <symbol>
-```
+
+`daemon_test.py` and `mcp_test.py` build their own temporary repositories. `proxy_test.py`, `diag.py` and `smoke.py` need a real
+repository and Intelephense; their configuration is `$CLAUDE_PLUGIN_ROOT/.lsp.json` (or the plugin directory given as an argument).
+`proxy_test.py` prints the same lines for any proxy, so two builds can be compared with `diff`. It takes the files to ask about from a
+scenario JSON (the format is in its docstring), so that no repository's names are in the script: keep the scenario of a real
+repository outside this repository.
+
+## Troubleshooting
+
+- **`... is missing; run cargo build --release`**: a binary that `php-include-lsp` starts is not next to it. Build everything with
+  `cargo build --release` and keep the binaries in one directory.
+- **`the daemon did not start; see daemon.log`**: read `$XDG_RUNTIME_DIR/php-include-lsp/daemon.log`. A daemon that is already running
+  holds `daemon.lock`; `php-include-lsp ensure` replaces one from an older build.
+- **No include features for a repository** (`no_mapping_file`): there is no `.intelephense-inject.json` at or above the file. Create it
+  with `php-include-lsp init`.
+- **Answers end with "provisional"**: the index is still being built; ask again in a moment. The log says when the edges are in
+  (`N files indexed in ...`) and when the trees are read.
+- **Template variables are reported as undefined, or `.tpl` files are not analysed**: Intelephense did not get its settings. Check
+  that `settings` (with `files.associations` for `.tpl`) is in `.lsp.json` and that the client reads it from `$CLAUDE_PLUGIN_ROOT`.
+- **Intelephense runs out of memory**: raise `--max-old-space-size` through `NODE_OPTIONS` (there are two Intelephense processes when the secondary is on).
+- **Changes in an unsaved buffer are not seen** by the include index (the daemon reads from disk); save the file.
