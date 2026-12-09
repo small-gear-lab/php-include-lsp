@@ -25,10 +25,18 @@ Everything else is passed through to Intelephense untouched.
 - `bin/php-include-lsp-init`: generates the mapping file of a repository from its `define()` calls
 - `bin/inject.py`: the mapping file and the include expression resolver
 - `bin/index.py`: the reverse include index and variable scope inheritance
-- `bin/scope.py`: a small PHP lexer that extracts variable definitions, scopes and include statements
+- `bin/scope_ts.py`: the same extraction (variable definitions, scopes, include statements) from the tree-sitter syntax tree
+- `bin/scope.py`: a small regex lexer with the same output, used when tree-sitter is not installed
 - `test/`: `scope_test.py` (no dependencies), `diag.py` (diagnostic counts per code), `smoke.py` (LSP smoke test)
 
 Requires Python 3.9+ and the `intelephense` npm package (a Premium licence key is optional; it enables the paid features).
+
+Variable scopes are read with [tree-sitter-php](https://github.com/tree-sitter/tree-sitter-php) when it is installed, and with a
+regex lexer (`bin/scope.py`, no dependencies, less accurate) otherwise:
+
+```
+pip install --target lib -r requirements.txt     # run in the repository root; lib/ is git-ignored and found automatically
+```
 
 ## Setup
 
@@ -91,22 +99,29 @@ For a repository with a mapping file, the proxy reads every include in the backg
 
 LSP clients such as Claude Code cannot call custom requests, so the index is exposed through standard features:
 
-- **Includers hint**: line 1 of an included file gets a hint diagnostic, "Included by N file(s): a.php:12, ...".
-- **findReferences at line 1, column 1** of a file returns the include statements that include it (the normal search when there are none).
+- **Edge labels.** `exact`: an include without variables. `candidate`: a same-named file found through a wrapper's `alternates`.
+  `fuzzy`: an include with variables; it is kept as a glob pattern and matched lazily when a reverse lookup arrives, so files added
+  later are picked up without re-scanning and a pattern with many matches does not blow up the index.
+- **Includers hint**: line 1 of an included file gets a hint diagnostic, "Included by N file(s): a.php:12, ...; possibly by M more
+  through dynamic includes: ..." (exact and candidate first, fuzzy separately).
+- **findReferences at line 1, column 1** of a file returns the include statements that include it: exact and candidate ones, or
+  the fuzzy ones when there is nothing else (an LSP location cannot carry a label). The normal search runs when there are none.
 - **Variable inheritance.** Intelephense runs with `undefinedVariables: "on"` (`"local"` never reports global-scope variables) and
   each "undefined variable" diagnostic (P1008) is sorted by the include flow:
 
   | include flow | result |
   |---|---|
-  | defined earlier in the file, in a file included earlier, or (global scope) in an includer up to its include line | demoted to a hint: `[defined via include flow: file:line]` |
+  | defined earlier in the file, in a file included earlier, or (global scope) in an includer up to its include line, through exact edges | demoted to a hint: `[defined via include flow: file:line]` |
+  | the same, but only through a candidate or fuzzy edge | demoted to a hint: `[possibly defined by a candidate includer ...]` |
   | includers are known, but none defines it | stays a warning: `[not defined in any of the N includers]` |
   | no includers, or an include with an unknown target is part of the flow | dropped (as with `undefinedVariables: "local"`) |
   | inside a function | Intelephense's verdict (includes inside the function are inherited) |
 
 - Variable definitions are read by `bin/scope.py`: assignments, `foreach`, `global`/`static`, parameters, `list()`, `catch`, and
   variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a diagnostic.
-- Conditional includes and execution order are not considered (only line order). With several candidates (globs), a definition in
-  any of the first 5 counts. A file with more than 300 includers (a shared part) has an unknown flow.
+- Conditional includes and execution order are not considered (only line order). A pattern with several matches counts a definition
+  in any of the first 5. A pattern that matches more than 30 files, or none, makes the flow unknown, and so does a file with more
+  than 300 includers (a shared part).
 - Turn it off with `"scopeInheritance": {"enabled": false}` in `proxy.json`.
 
 ## Tests

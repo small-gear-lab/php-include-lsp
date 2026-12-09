@@ -165,18 +165,60 @@ def include_paths(file_path, line, col, consts=None, root=None, wrappers=None):
     return []
 
 
+def _bases(file_path, path, root):
+    """Candidate absolute paths for a joined path: relative to the including file's directory, then to the repository root."""
+    if os.path.isabs(path):
+        return [os.path.normpath(path)]
+    out = [os.path.normpath(os.path.join(os.path.dirname(file_path), path))]
+    if root:
+        out.append(os.path.normpath(os.path.join(root, path)))
+    return out
+
+
 def scan_line(file_path, line, consts, root, wrappers=None):
-    """Every include statement in `line`: [(start col, end col, existing target files, whether a variable became '*')].
-    Statements that cannot be resolved (unknown constant, unreadable expression) are included with an empty file list,
-    so that callers can tell there is an include whose target is unknown."""
+    """Every include statement in `line`, for the reverse index: [(start col, end col, exact, patterns)].
+
+    exact    : [(absolute path, label)] of existing files for an include without variables. The label is 'exact', or
+               'candidate' for a file found through a wrapper's `alternates`
+    patterns : [(absolute glob pattern, label 'fuzzy')] for an include with variables. Nothing is expanded here; matching
+               against a concrete file is done lazily by the caller, so files added later are picked up without re-scanning
+    A statement that cannot be resolved (unknown constant, unreadable expression, only variables) comes back with both lists
+    empty, so that callers can tell there is an include whose target is unknown."""
     out = []
     for m in _STMT.finditer(line):
         r = _parse(line, m, consts, root)
         if r is None or r is _UNRESOLVED:
-            out.append((m.start(), m.end(), [], False))
+            out.append((m.start(), m.end(), [], []))
             continue
         end, path, dynamic = r
-        out.append((m.start(), end, _targets(file_path, m, path, dynamic, root, wrappers), dynamic))
+        alts = []
+        if root:
+            for w in wrappers or ():
+                if w.get('match') and w['match'] in m.group(0):
+                    alts += w.get('alternates') or []
+        if dynamic:
+            if not re.sub(r'[*/.]', '', path):
+                out.append((m.start(), end, [], []))  # only variables: nothing to go on
+                continue
+            pats = []
+            for b in _bases(file_path, path, root):
+                for cand in [b] + [b.replace(frm, to, 1) for frm, to in alts if frm in b]:
+                    if cand not in pats:
+                        pats.append(cand)
+            out.append((m.start(), end, [], [(p, 'fuzzy') for p in pats]))
+            continue
+        exact = []
+        for b in _bases(file_path, path, root):
+            if os.path.isfile(b):
+                exact.append((b, 'exact'))
+                for frm, to in alts:
+                    rel = '/' + os.path.relpath(b, root).replace(os.sep, '/')
+                    if frm in rel:
+                        v = os.path.join(root, rel.replace(frm, to, 1).lstrip('/'))
+                        if os.path.isfile(v) and (v, 'candidate') not in exact:
+                            exact.append((v, 'candidate'))
+                break  # prefer the first base that finds something
+        out.append((m.start(), end, exact, []))
     return out
 
 

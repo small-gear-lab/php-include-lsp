@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlparse, quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inject  # resolves constants in include expressions with the per-repository mapping file (.intelephense-inject.json)
-import scope, index as incindex  # reverse include index and variable scope inheritance across includes
+import index as incindex  # reverse include index and variable scope inheritance across includes
 
 ROOT = os.environ.get('CLAUDE_PLUGIN_ROOT') or os.path.expanduser('~/.config/php-include-lsp')
 INTELEPHENSE = os.environ.get('INTELEPHENSE_BIN') or shutil.which('intelephense') or 'intelephense'
@@ -178,8 +178,8 @@ def main():
             c = plain_parse.get(path)
             if not c or c[0] != mt:
                 with open(path, encoding='utf-8', errors='replace') as f:
-                    c = plain_parse[path] = (mt, scope.parse(f.read()))
-            return scope.scope_at(c[1]['scopes'], line) == 0
+                    c = plain_parse[path] = (mt, incindex.scope.parse(f.read()))
+            return incindex.scope.scope_at(c[1]['scopes'], line) == 0
         except Exception:
             return True
 
@@ -206,17 +206,28 @@ def main():
                     if kind == 'inherited':
                         d['severity'] = 4
                         d['message'] += f'  [defined via include flow: {os.path.relpath(info[0], ix.root)}:{info[1] + 1}]'
+                    elif kind == 'maybe':
+                        d['severity'] = 4
+                        d['message'] += f'  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {os.path.relpath(info[0], ix.root)}:{info[1] + 1}]'
                     elif kind == 'missing':
                         d['message'] += f'  [not defined in any of the {info} includers]'
             out.append(d)
         if ready:
-            ers = ix.includers_of(path)
-            if ers:
-                shown = ', '.join(f'{os.path.relpath(s, ix.root)}:{i.line + 1}' for s, i in ers[:5])
-                more = f' and {len(ers) - 5} more' if len(ers) > 5 else ''
+            refs = ix.includers_of(path)
+            if refs:
+                def fmt(rs):
+                    shown = ', '.join(f'{os.path.relpath(r.src, ix.root)}:{r.inc.line + 1}' for r in rs[:5])
+                    return shown + (f' and {len(rs) - 5} more' if len(rs) > 5 else '')
+                sure = [r for r in refs if r.label != 'fuzzy']
+                maybe = [r for r in refs if r.label == 'fuzzy']
+                parts = []
+                if sure:
+                    parts.append(f'Included by {len(sure)} file(s): {fmt(sure)}')
+                if maybe:
+                    parts.append(f'possibly by {len(maybe)} more through dynamic includes: {fmt(maybe)}')
                 zero = {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 0}}
                 out.append({'range': zero, 'severity': 4, 'source': 'include-index', 'code': 'include-index',
-                            'message': f'Included by {len(ers)} file(s): {shown}{more}'})
+                            'message': '; '.join(parts)})
         return out
 
     def publish(uri):
@@ -260,8 +271,12 @@ def main():
             try:
                 ix.ready.wait(120)
                 ix.sync()
-                locs = [{'uri': 'file://' + quote(s), 'range': {'start': {'line': i.line, 'character': i.col}, 'end': {'line': i.line, 'character': i.end}}}
-                        for s, i in ix.includers_of(path)]
+                refs = ix.includers_of(path)
+                # An LSP location has no label: return the sure includers (exact / candidate); the fuzzy ones (dynamic
+                # includes) only when there is nothing else. The hint diagnostic on line 1 always tells them apart.
+                refs = [r for r in refs if r.label != 'fuzzy'] or refs
+                locs = [{'uri': 'file://' + quote(r.src), 'range': {'start': {'line': r.inc.line, 'character': r.inc.col}, 'end': {'line': r.inc.line, 'character': r.inc.end}}}
+                        for r in refs]
                 if locs:
                     notify_client({'jsonrpc': '2.0', 'id': msg['id'], 'result': locs})
                 else:
