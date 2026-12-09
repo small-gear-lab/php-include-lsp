@@ -2,6 +2,7 @@
 //! built the answer is provisional, and ends with a note that says so.
 
 use std::{
+	fmt::Write as _,
 	future::Future,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -169,6 +170,118 @@ fn render(root: &str, node: &Value, indent: usize, out: &mut Vec<String>) {
 	}
 }
 
+/// `file:line` where a route of `variable_coverage` ends, with the statements it came through (1-based lines).
+fn route_line(root: &str, route: &Value) -> String {
+	let hops = route["hops"].as_array().cloned().unwrap_or_default();
+	let at = |h: &Value| {
+		format!(
+			"{}:{}",
+			rel(root, h["file"].as_str().unwrap_or("")),
+			h["line"].as_u64().unwrap_or(0) + 1
+		)
+	};
+	let Some(last) = hops.last() else {
+		return "the file itself".to_owned();
+	};
+	let mut text = at(last);
+	if last["scope"].as_u64().unwrap_or(0) != 0 {
+		text.push_str(" (inside a function)");
+	}
+	if hops.len() > 1 {
+		let via: Vec<String> = hops[..hops.len() - 1].iter().map(at).collect();
+		let _ = write!(text, " via {}", via.join(", "));
+	}
+	let label = route["label"].as_str().unwrap_or("exact");
+	if label != "exact" {
+		let _ = write!(text, " [{label} edge]");
+	}
+	text
+}
+
+/// The text of a `variable_coverage` answer.
+fn coverage_text(root: &str, where_: &str, name: &str, result: &Value) -> String {
+	let n = |key: &str| result["contexts"][key].as_u64().unwrap_or(0);
+	let list = |kind: &str, shown: usize, total: u64| -> String {
+		let routes = result[kind].as_array().cloned().unwrap_or_default();
+		let mut lines: Vec<String> = routes
+			.iter()
+			.map(|r| {
+				let extra = r["detail"]["reason"]
+					.as_str()
+					.map_or_else(String::new, |reason| {
+						format!(" ({})", reason.replace('_', " "))
+					});
+				format!("  {}{extra}", route_line(root, r))
+			})
+			.collect();
+		let hidden = total.saturating_sub(u64::try_from(shown.min(lines.len())).unwrap_or(0));
+		if hidden > 0 {
+			lines.push(format!("  ... and {hidden} more"));
+		}
+		lines.join("\n")
+	};
+	let total = n("total");
+	let state = result["state"].as_str().unwrap_or("");
+	let mut out = vec![match state {
+		"not_applicable" => format!(
+			"${name} at {where_} is inside a function: the including files cannot define a variable of a function, so there are no include contexts to compare."
+		),
+		"no_includers" => format!(
+			"${name} at {where_}: nothing includes this file, so there is only one context, and it does not define the variable."
+		),
+		"all_defined" => format!(
+			"${name} at {where_} is defined in all {} analysed include context(s), as far as line order tells.",
+			n("defined")
+		),
+		"partial" => format!(
+			"${name} at {where_} is defined in {} of {total} include contexts; the others leave it undefined (as far as line order tells).",
+			n("defined")
+		),
+		"none_defined" => format!(
+			"${name} at {where_} is not defined in any of the {} analysed include context(s).",
+			n("undefined")
+		),
+		_ => format!(
+			"${name} at {where_}: no include context could be analysed, so it is not known whether the variable is defined."
+		),
+	}];
+	if n("undefined") > 0 {
+		let confirmed = n("undefined_confirmed");
+		out.push(format!(
+			"Left undefined when included from ({confirmed} through exact edges only, {} through a candidate or fuzzy edge that may not exist):\n{}",
+			n("undefined") - confirmed,
+			list("undefined", 16, n("undefined"))
+		));
+	}
+	if n("defined") > 0 {
+		let possible = n("defined_possible");
+		let note = if possible > 0 {
+			format!(" ({possible} of them only through a candidate or fuzzy edge)")
+		} else {
+			String::new()
+		};
+		out.push(format!(
+			"Defined when included from{note}:\n{}",
+			list("defined", 16, n("defined"))
+		));
+	}
+	if n("unknown") > 0 {
+		out.push(format!(
+			"{} context(s) could not be analysed, and are not counted as undefined:\n{}",
+			n("unknown"),
+			list("unknown", 16, n("unknown"))
+		));
+	}
+	if result["truncated"].as_bool().unwrap_or(false) {
+		out.push(
+			"The search hit its limit (depth or number of files), so the answer is incomplete."
+				.to_owned(),
+		);
+	}
+	out.push("Contexts are counted per include statement and route, by line order (no control flow; conditional includes count); it does not guarantee that the variable is set at run time.".to_owned());
+	out.join("\n")
+}
+
 #[rmcp::tool_router(router = include_tool_router, vis = "pub(crate)")]
 impl IncludeServer {
 	#[rmcp::tool(
@@ -288,6 +401,34 @@ impl IncludeServer {
 			Ok((text, reply))
 		})
 		.await
+	}
+
+	#[rmcp::tool(
+		description = "Whether a variable is defined in each include context of a file: for every include statement that pulls the file in (and, when the includer does not define the variable before that statement, the statements that pull the includer in), is there a definition before it? Reports the state (all_defined, partial, none_defined, indeterminate, ...), how many contexts define it, and the includers (file:line) that leave it undefined. Unlike variable_origin, which stops at the first definition, this finds a template whose variable is set by some includers and not by others. Routes through candidate or fuzzy edges are marked and are not confirmed gaps; contexts that cannot be analysed (an include with an unknown target, a cycle, a limit) are never reported as undefined."
+	)]
+	async fn variable_coverage(
+		&self,
+		Parameters(args): Parameters<OriginArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let (path, line) = (real_path(&args.file), line_index(args.line)?);
+				let name = args.name.trim_start_matches('$').to_owned();
+				if name.is_empty() {
+					return Err(ToolError("`name` is required".to_owned()));
+				}
+				let reply = self
+					.ask(
+						"variable_coverage",
+						json!({"path": path, "line": line, "name": name}),
+					)
+					.await?;
+				let root = reply.root().unwrap_or("").to_owned();
+				let where_ = format!("{}:{}", rel(&root, &path), line + 1);
+				let text = coverage_text(&root, &where_, &name, &reply.result);
+				Ok((text, reply))
+			})
+			.await
 	}
 
 	#[rmcp::tool(

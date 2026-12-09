@@ -7,6 +7,9 @@
 //! * `inc`: exact target file -> the set of files that include it
 //! * `fz`:  including file -> its fuzzy edges (includes with variables, kept as glob patterns and matched lazily)
 //!
+//! `coverage` (see `coverage.rs`) asks the same question as `classify` / `origin` for every include context instead of the first
+//! one that has an answer.
+//!
 //! Variable definitions and scopes are read with `php-scope` only for the files that need them (cached by mtime).
 //! Lines and columns are 0-based; paths are absolute strings, as in the Python code.
 
@@ -29,6 +32,12 @@ use indexmap::IndexMap;
 use php_scope::Parsed;
 use regex::Regex;
 use serde_json::Value;
+
+mod coverage;
+
+pub use coverage::{
+	Coverage, Hop, Limits, MAX_DEPTH, MAX_NODES, MAX_ROUTES, Outcome, Reason, Route, State,
+};
 
 pub const PATTERNS: [&str; 4] = ["*.php", "*.tpl", "*.inc", "*.phtml"];
 /// When one include has more candidates than this, only the first ones are examined.
@@ -150,6 +159,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 	(0..=last_start).find(|&i| haystack[i] == first && haystack[i..].starts_with(needle))
 }
 
+static HALT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)__halt_compiler\s*\(").unwrap());
+
+/// The part of a file that PHP reads: it stops at `__halt_compiler()`, and what follows is data (a phar archive is a few
+/// megabytes of it, and reading it as code takes tens of seconds).
+fn before_halt(text: &str) -> &str {
+	HALT.find(text).map_or(text, |m| &text[..m.start()])
+}
+
 fn mtime_ns(path: &str) -> Option<i128> {
 	let meta = fs::metadata(path).ok()?;
 	Some(i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()))
@@ -159,14 +176,6 @@ fn read_lossy(path: &str) -> Option<String> {
 	fs::read(path)
 		.ok()
 		.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-static HALT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)__halt_compiler\s*\(").unwrap());
-
-/// The part of a file that PHP reads: it stops at `__halt_compiler()`, and what follows is data (a phar archive is a few
-/// megabytes of it, and reading it as code takes tens of seconds).
-fn before_halt(text: &str) -> &str {
-	HALT.find(text).map_or(text, |m| &text[..m.start()])
-}
-
 }
 
 #[derive(Default)]
@@ -174,6 +183,22 @@ struct Caches {
 	parsed: HashMap<String, (i128, Arc<Parsed>)>,
 	incs: HashMap<String, (i128, Arc<Vec<Inc>>)>,
 	globs: HashMap<String, Vec<String>>,
+	/// Answers of the include contexts (`coverage`) that stay the same until the index changes; all of them are dropped by
+	/// `apply`, like `globs`.
+	flows: Flows,
+}
+
+/// How many entries a cache of `Flows` may hold before it is emptied (a sweep over a whole repository must not grow it forever).
+const MAX_FLOW_ENTRIES: usize = 100_000;
+
+#[derive(Default)]
+struct Flows {
+	/// (file, variable) -> where including the file defines the variable (as `included_defines` with nothing seen yet)
+	defines: HashMap<(String, String), Found>,
+	/// file -> the include statements that reach it
+	includers: HashMap<String, Arc<Vec<Ref>>>,
+	/// (file, scope, line) -> the line of the first include before the point whose target is unknown
+	uncertain: HashMap<(String, u32, usize), Option<usize>>,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -428,6 +453,7 @@ impl Index {
 		caches.parsed.remove(path);
 		caches.incs.remove(path);
 		caches.globs.clear();
+		caches.flows = Flows::default();
 		let Some(outs) = outs else {
 			self.out.shift_remove(path);
 			return;
@@ -746,6 +772,61 @@ impl Index {
 		None
 	}
 
+	/// `included_defines` for `path` on its own (nothing seen yet), remembered until the index changes. Whether the include
+	/// closure of a file defines a variable does not depend on how the walk got there, so the contexts that meet in a shared
+	/// part share the answer.
+	fn included_defines_cached(&self, path: &str, name: &str) -> Found {
+		let key = (path.to_owned(), name.to_owned());
+		if let Some(found) = self.caches.lock().unwrap().flows.defines.get(&key) {
+			return found.clone();
+		}
+		let found = self.included_defines(path, name, &mut HashSet::new());
+		let mut caches = self.caches.lock().unwrap();
+		if caches.flows.defines.len() >= MAX_FLOW_ENTRIES {
+			caches.flows.defines.clear();
+		}
+		caches.flows.defines.insert(key, found.clone());
+		found
+	}
+
+	/// `includers_of`, remembered until the index changes (it does not depend on the variable asked about).
+	fn includers_cached(&self, path: &str) -> Arc<Vec<Ref>> {
+		if let Some(refs) = self.caches.lock().unwrap().flows.includers.get(path) {
+			return Arc::clone(refs);
+		}
+		let refs = Arc::new(self.includers_of(path));
+		let mut caches = self.caches.lock().unwrap();
+		if caches.flows.includers.len() >= MAX_FLOW_ENTRIES {
+			caches.flows.includers.clear();
+		}
+		caches
+			.flows
+			.includers
+			.insert(path.to_owned(), Arc::clone(&refs));
+		refs
+	}
+
+	/// The line of the first include of scope `scope` up to `line` of `path` whose target is unknown (see `uncertain`),
+	/// remembered until the index changes.
+	fn first_uncertain_include(&self, path: &str, scope: u32, line: usize) -> Option<usize> {
+		let key = (path.to_owned(), scope, line);
+		if let Some(found) = self.caches.lock().unwrap().flows.uncertain.get(&key) {
+			return *found;
+		}
+		let mut seen = HashSet::new();
+		let found = self
+			.includes_of(path)
+			.iter()
+			.find(|inc| inc.scope == scope && inc.line <= line && self.include_uncertain(inc, &mut seen))
+			.map(|inc| inc.line);
+		let mut caches = self.caches.lock().unwrap();
+		if caches.flows.uncertain.len() >= MAX_FLOW_ENTRIES {
+			caches.flows.uncertain.clear();
+		}
+		caches.flows.uncertain.insert(key, found);
+		found
+	}
+
 	fn target_uncertain(&self, path: &str, seen: &mut HashSet<Seen>) -> bool {
 		if !seen.insert(Seen::Target(path.to_owned())) {
 			return false;
@@ -986,6 +1067,15 @@ mod tests {
 	}
 
 	#[test]
+	fn code_stops_at_halt_compiler() {
+		assert_eq!(
+			before_halt("<?php\n$a = 1;\n__HALT_COMPILER(); junk"),
+			"<?php\n$a = 1;\n"
+		);
+		assert_eq!(before_halt("<?php $a = 1;"), "<?php $a = 1;");
+	}
+
+	#[test]
 	fn glob_cases() {
 		let cases: [(&str, &str, bool); 12] = [
 			("/a/b/*.php", "/a/b/x.php", true),
@@ -1041,12 +1131,3 @@ mod tests {
 		}
 	}
 }
-	#[test]
-	fn code_stops_at_halt_compiler() {
-		assert_eq!(
-			before_halt("<?php\n$a = 1;\n__HALT_COMPILER(); junk"),
-			"<?php\n$a = 1;\n"
-		);
-		assert_eq!(before_halt("<?php $a = 1;"), "<?php $a = 1;");
-	}
-

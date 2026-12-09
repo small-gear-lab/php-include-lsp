@@ -46,6 +46,11 @@ assert r['meta']['provisional'] and [t['file'] for t in r['includes'][0]['target
 # refine works too, and says that it is provisional
 r = c.call('refine', {'path': big_part, 'diagnostics': []})
 assert r['meta']['provisional'], r
+# variable_coverage is provisional too (a context may be missing), and refine drops the global-scope diagnostics, so no warning
+r = c.call('variable_coverage', {'path': big_part, 'line': 1, 'name': 'x'})
+assert r['meta']['provisional'] and r['meta']['state'] == 'indexing', r['meta']
+r = c.call('refine', {'path': big_part, 'diagnostics': [{'range': {'start': {'line': 1, 'character': 5}, 'end': {'line': 1, 'character': 7}}, 'severity': 1, 'code': 'P1008', 'message': "Undefined variable '$x'."}]})
+assert r['meta']['provisional'] and r['diagnostics'] == [], r
 # once the edges are in, nothing is provisional any more
 assert c.call('wait', {'root': big, 'timeout': 30})['ready']
 r = c.call('includers', {'path': big_part})
@@ -84,6 +89,44 @@ assert not any(d.get('code') == 'include-index' for d in c.call('refine', {'path
 plain = os.path.join(tmp, 'plain.php'); open(plain, 'w').write('<?php\n$a = $b;\n')
 r = c.call('refine', {'path': plain, 'diagnostics': [diag(1, 'b')]})
 assert r['diagnostics'] == [] and r['meta']['state'] == 'no_mapping_file', r
+
+# variable_coverage: the include contexts are compared, where variable_origin / classify stop at the first definition
+cov = make_repo('cov', {'a.php': "<?php\n$title = 'a';\ninclude ROOT . '/common.tpl';\n", 'b.php': "<?php\n$title = 'b';\ninclude ROOT . '/common.tpl';\n",
+                        'c.php': "<?php\ninclude ROOT . '/common.tpl';\n", 'common.tpl': "<?php\necho $title;\n"})
+common = os.path.join(cov, 'common.tpl')
+assert c.call('open', {'folder': cov})['roots'] == [cov]
+assert c.call('wait', {'root': cov, 'timeout': 30})['ready']
+assert c.call('classify', {'path': common, 'line': 1, 'name': 'title'})['kind'] == 'inherited'   # unchanged: one path is enough
+r = c.call('variable_coverage', {'path': common, 'line': 1, 'name': 'title'})
+assert r['state'] == 'partial' and r['complete'] and not r['truncated'], r
+assert r['contexts'] == {'total': 3, 'defined': 2, 'defined_possible': 0, 'undefined': 1, 'undefined_confirmed': 1, 'unknown': 0}, r
+assert [(h['file'], h['line']) for h in r['undefined'][0]['hops']] == [(os.path.join(cov, 'c.php'), 1)], r
+assert r['undefined'][0]['outcome'] == 'undefined' and r['undefined'][0]['label'] == 'exact', r
+assert sorted(x['detail']['file'] for x in r['defined']) == [os.path.join(cov, 'a.php'), os.path.join(cov, 'b.php')], r
+assert not r['meta']['provisional']
+assert c.call('variable_coverage', {'path': common, 'line': 1, 'name': 'nope'})['state'] == 'none_defined'
+try:
+    c.call('variable_coverage', {'path': common, 'name': 'title'}); assert False, 'line is required'
+except c.DaemonError as e:
+    assert e.code == 'bad_request', e
+# refine: a gap that is confirmed makes the demoted diagnostic a warning that names the includer
+r = c.call('refine', {'path': common, 'diagnostics': [diag(1, 'title')], 'hint': False})
+d = r['diagnostics'][0]
+assert d['severity'] == 2 and 'defined via include flow' in d['message'], d
+assert 'title is defined in 2 of 3 include contexts.' in d['message'] and 'Possibly undefined when included from:\n    c.php:2' in d['message'], d
+# every includer defines it: the hint stays a hint
+open(os.path.join(cov, 'c.php'), 'w').write("<?php\n$title = 'c';\ninclude ROOT . '/common.tpl';\n")
+until(lambda: c.call('variable_coverage', {'path': common, 'line': 1, 'name': 'title'})['state'] == 'all_defined', 'the watcher sees c.php')
+d = c.call('refine', {'path': common, 'diagnostics': [diag(1, 'title')], 'hint': False})['diagnostics'][0]
+assert d['severity'] == 4 and 'include contexts' not in d['message'], d
+# an include with an unknown target before the include is not an undefined route
+open(os.path.join(cov, 'c.php'), 'w').write("<?php\ninclude UNMAPPED . '/setup.php';\ninclude ROOT . '/common.tpl';\n")
+until(lambda: c.call('variable_coverage', {'path': common, 'line': 1, 'name': 'title'})['contexts']['unknown'], 'the watcher sees c.php again')
+r = c.call('variable_coverage', {'path': common, 'line': 1, 'name': 'title'})
+assert r['state'] == 'all_defined' and not r['complete'] and r['contexts']['unknown'] == 1, r
+assert r['unknown'][0]['detail']['reason'] == 'unresolved_include', r
+d = c.call('refine', {'path': common, 'diagnostics': [diag(1, 'title')], 'hint': False})['diagnostics'][0]
+assert d['severity'] == 4 and '1 of 3 include contexts could not be analysed: unresolved_include' in d['message'], d
 
 # ---- watcher: edits and new files are picked up without any request telling the daemon ----
 def w(name, text):

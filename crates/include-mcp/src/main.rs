@@ -1,5 +1,5 @@
 //! MCP server (stdio) exposing the include index of the resident daemon as tools: `who_includes`, `resolve_include`,
-//! `variable_origin`, `include_tree`. The index itself lives in the daemon (see `include-daemon`).
+//! `variable_origin`, `variable_coverage`, `include_tree`. The index itself lives in the daemon (see `include-daemon`).
 #![allow(
 	clippy::multiple_crate_versions,
 	reason = "rmcp pulls `syn` twice: `tracing-attributes` uses 2, `rmcp-macros` uses 3 (build time only)"

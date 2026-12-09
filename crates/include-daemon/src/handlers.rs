@@ -11,7 +11,7 @@ use std::{
 };
 
 use include_client::PROTOCOL;
-use include_index::{Flow, Node};
+use include_index::{Coverage, Flow, Node, Outcome, Reason, Route};
 use include_resolver::{CONFIG_NAME, find_config};
 use serde_json::{Value, json};
 
@@ -245,6 +245,17 @@ impl Daemon {
 				let (kind, info) = flow_json(&flow);
 				json!({"kind": kind, "info": info})
 			}
+			"variable_coverage" => {
+				let line = to_usize(number("line").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "line is required".into(),
+				})?);
+				let name = text("name").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "name is required".into(),
+				})?;
+				coverage_json(&index.coverage(path, line, name, true))
+			}
 			"resolve_include" => {
 				let line = to_usize(number("line").ok_or_else(|| Failure {
 					code: "bad_request",
@@ -282,6 +293,43 @@ fn flow_json(flow: &Flow) -> (&'static str, Value) {
 		Flow::Keep => ("keep", Value::Null),
 		Flow::Undefined => ("undefined", Value::Null),
 	}
+}
+
+fn route_json(route: &Route) -> Value {
+	let hops: Vec<Value> = route
+		.hops
+		.iter()
+		.map(|h| json!({"file": h.file, "line": h.line, "col": h.col, "scope": h.scope, "label": h.label.as_str()}))
+		.collect();
+	let (kind, detail) = match &route.outcome {
+		Outcome::Defined { file, line } => ("defined", json!({"file": file, "line": line})),
+		Outcome::Undefined => ("undefined", Value::Null),
+		Outcome::Unknown(reason) => (
+			"unknown",
+			match reason {
+				Reason::UnresolvedInclude { file, line } => {
+					json!({"reason": reason.as_str(), "file": file, "line": line})
+				}
+				Reason::TooManyIncluders(n) => json!({"reason": reason.as_str(), "includers": n}),
+				Reason::Cycle | Reason::Depth | Reason::Budget => json!({"reason": reason.as_str()}),
+			},
+		),
+	};
+	json!({"hops": hops, "label": route.label.as_str(), "outcome": kind, "detail": detail})
+}
+
+/// The result of `variable_coverage`: the state, the counts (always complete) and the first routes of each kind.
+fn coverage_json(c: &Coverage) -> Value {
+	let routes = |list: &[Route]| list.iter().map(route_json).collect::<Vec<_>>();
+	json!({
+		"state": c.state.as_str(),
+		"complete": c.complete,
+		"truncated": c.truncated,
+		"contexts": {"total": c.total(), "defined": c.defined, "defined_possible": c.defined_possible, "undefined": c.undefined, "undefined_confirmed": c.undefined_confirmed, "unknown": c.unknown},
+		"defined": routes(&c.defined_routes),
+		"undefined": routes(&c.undefined_routes),
+		"unknown": routes(&c.unknown_routes),
+	})
 }
 
 fn node_json(node: &Node) -> Value {

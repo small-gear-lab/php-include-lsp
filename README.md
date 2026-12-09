@@ -26,13 +26,16 @@ What it adds on top of a plain Intelephense:
   second (see [Performance](#performance)).
 - **Variable scope inheritance across includes.** An included file shares the variable scope of the include statement, but
   Intelephense analyses files one by one, so every variable a template inherits is reported as undefined. The proxy sorts those
-  diagnostics by the include flow.
+  diagnostics by the include flow, and warns when only some of the include contexts define the variable.
+- **Include contexts.** One definition is enough to hide a diagnostic, but a template that three files include may be set up by
+  only two of them. The index can also evaluate every include context on its own and name the includers that leave a variable
+  undefined (`variable_coverage`; see [Include contexts](#include-contexts)).
 - **Two PHP versions at once.** Intelephense reports diagnostics for one PHP version only; the proxy runs two processes (for
   example 8.x and 7.2) and merges the diagnostics, labelling the ones that appear only for the older version.
 - **Configuration requests.** Some LSP clients (Claude Code) do not answer `workspace/configuration`, which Intelephense uses to
   receive settings such as `files.associations`; the proxy answers them from the `settings` of `.lsp.json`.
 - **MCP tools** for clients that work through tools: the include index (`who_includes`, `resolve_include`, `variable_origin`,
-  `include_tree`) and, for clients without LSP support such as Codex, definitions, references, hover and diagnostics.
+  `variable_coverage`, `include_tree`) and, for clients without LSP support such as Codex, definitions, references, hover and diagnostics.
 
 Everything else is passed through to Intelephense untouched.
 
@@ -203,6 +206,7 @@ appended to `.git/info/exclude`.
   |---|---|
   | defined earlier in the file, in a file included earlier, or (global scope) in an includer up to its include line, through exact edges | demoted to a hint: `[defined via include flow: file:line]` |
   | the same, but only through a candidate or fuzzy edge | demoted to a hint: `[possibly defined by a candidate includer ...]` |
+  | the same, and some include contexts define the variable while others (through exact edges) do not | a warning: the hint text plus `$x is defined in 2 of 3 include contexts.` and the includers that leave it undefined (see [Include contexts](#include-contexts)) |
   | includers are known, but none defines it | stays a warning: `[not defined in any of the N includers]` |
   | no includers, or an include with an unknown target is part of the flow | dropped (as with `undefinedVariables: "local"`) |
   | inside a function | Intelephense's verdict (includes inside the function are inherited) |
@@ -217,6 +221,67 @@ appended to `.git/info/exclude`.
 - Everything else (requests, responses, notifications) passes through unchanged. stdout is reserved for the LSP protocol; logs go
   to stderr.
 
+### Include contexts
+
+`classify` and `variable_origin` stop at the first path that has a definition. `Index::coverage` (crate `include-index`,
+`coverage.rs`) walks the same flow (line order, the same lazily resolved edges, the same limits on targets) without stopping, and
+evaluates every **include context** on its own: one context is one route from the file that is asked about up through the including
+files. The include statement that pulls the file in is the first step; if its file does not define the variable before that
+statement, the statements that pull *that* file in are the next steps, and so on, until a definition is found or a file without
+includers is reached. Two include statements in one file are two contexts, an include inside a function is a context of its own
+(nothing flows from the file level into a function), and a definition in a file that was included earlier counts for every context.
+
+The state says what the contexts that could be judged say together:
+
+| state | meaning |
+|---|---|
+| `all_defined` | every context that could be judged has a definition before its include statement |
+| `partial` | some contexts have one and some do not: the includers that do not are listed as `file:line` (with the statements they were reached through) |
+| `none_defined` | no context that could be judged has one |
+| `indeterminate` | no context could be judged |
+| `no_includers` | nothing includes the file, and nothing before the point defines the variable |
+| `not_applicable` | the question is about a line inside a function |
+
+What keeps it from claiming too much:
+
+- **Edge labels are kept apart from definitions.** A route has the weakest label of its edges. A context that is undefined at the
+  end of a `candidate` or `fuzzy` route may not exist (the includer may not really reach the file), so it counts as *possibly*
+  undefined (`undefined`), and only routes of `exact` edges are *confirmed* (`undefined_confirmed`). A warning needs a confirmed gap
+  next to a context that defines the variable. A definition found through a weak edge still counts as a definition (as it does for
+  `classify`: the goal is to hide false positives), and is counted in `defined_possible`.
+- **A route that cannot be judged is never undefined.** It is `unknown`, with a reason: an include with an unknown target before the point
+  (an unmapped constant, a vague pattern, a file that does not exist), a file with more than 300 includers, a cycle, or a limit
+  (below). The report is then `complete: false`, the diagnostic says how many contexts could not be analysed, and the state is
+  computed from the contexts that could be judged.
+- **Limits and cost.** The walk is memoised per node (file, scope, line) for one query, so routes that meet in a shared part are
+  evaluated once and their counts are added (the counts are exact; the lists name the first 16 routes of each kind, the exact ones
+  first). A result that depends on where the walk is (a cycle, a limit) is not memoised. One query examines at most 2,000 nodes and
+  climbs at most 24 files (`truncated: true` when it is cut); a file with more includers than the limit is `too_many_includers`.
+  Nothing is cached between queries, so a changed file needs no invalidation. It runs only for a P1008 that `classify` has already
+  demoted. What does not depend on the variable (the includers of a file, the includes with an unknown target before a point) and
+  whether the include closure of a file defines a variable are remembered until the index changes (`apply` drops them, like the
+  glob results), so contexts that meet in a shared part, and the questions of one template, share the work. On a repository of
+  about 14,000 files, asked about the variables that the includers of a file define (a sample of 4,000 questions, once the syntax
+  trees are read), a query took 1.1 ms on average and 0.11 s at most, as long as `classify` (1.2 ms); without the shared answers it
+  was 5.8 ms and 0.8 s. Asked about the variables a file defines itself: 0.17 ms on average and 33 ms at most. Files after `__halt_compiler()` (a phar archive) are not read as code: reading a 3 MB phar took 25 s.
+- **It is the same approximation as the rest of the index.** Definitions are compared with include statements by line order, with no
+  control flow: "defined" means that a definition comes before the include statement in the text, not that the variable is set when the
+  code runs. While the index is being built the answer is provisional (`meta.provisional`): contexts may be missing, and the proxy
+  does not look at global-scope diagnostics at all until the index is ready.
+
+The LSP proxy and the Neovim client get this through `refine`; nothing in the editor configuration changes. The message of a warning
+looks like this:
+
+```text
+Undefined variable '$title'.  [defined via include flow: a.php:2]
+  $title is defined in 2 of 3 include contexts.
+  Possibly undefined when included from:
+    c.php:42
+```
+
+A route through several files is written `c.php:42 via mid.tpl:10` (the statement where it ends, then the statements it came
+through); an include inside a function is marked, and a weak route has its label.
+
 ### Edge labels and limits
 
 - **Edge labels.** `exact`: an include without variables. `candidate`: a same-named file found through a wrapper's `alternates`.
@@ -225,8 +290,9 @@ appended to `.git/info/exclude`.
 - Variable definitions are read from the syntax tree (tree-sitter-php): assignments, `foreach`, `global`/`static`, parameters,
   `list()`, `catch`, and variables passed directly to a call (they may be defined by reference). Errors lean toward hiding a
   diagnostic: the goal is to hide false positives, not to analyse control flow.
-- A definition is found by the first path that has one (it does not say which definition applies), and one path is enough:
-  "defined" does not mean every includer defines it. Conditional includes and execution order are not considered (only line order).
+- `classify` and `variable_origin` find a definition by the first path that has one (it does not say which definition applies), and
+  one path is enough: "defined" does not mean every includer defines it. For that, see [Include contexts](#include-contexts).
+  Conditional includes and execution order are not considered (only line order).
 - A pattern with several matches counts a definition in any of the first 5. A pattern that matches more than 30 files, or none,
   makes the flow unknown, and so does a file with more than 300 includers (a shared part).
 - Include statements are read line by line, so an include whose expression spans several lines is not followed.
@@ -242,6 +308,10 @@ absolute or relative to the working directory):
 - `resolve_include(file, line)`: the files the include statement(s) on that line point to
 - `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how reliable that path is (exact
   edges are statically resolved; that is a statement about the include edges, not a guarantee that the variable is set at run time)
+- `variable_coverage(file, line, name)`: whether the variable is defined in each include context of the file (see
+  [Include contexts](#include-contexts)): the state, how many contexts define it, the includers (file:line) that leave it undefined,
+  and the contexts that could not be analysed. It does not replace `variable_origin`, which answers "where does it come from"
+  from the first definition it finds
 - `include_tree(file, depth)`: what a file includes and what includes it, as trees (depth 2 by default, at most 5)
 
 A tool call waits up to 20 seconds (`PHP_INCLUDE_LSP_READY_WAIT`) for the index of the file's repository. If the index is still being
@@ -339,12 +409,27 @@ tenth round also lists the repository for new files. The proxy also reports open
 | `includers` | `path` | `{includers: [{src, line, col, end, label, scope}]}`, ordered by label, file and line |
 | `classify` | `path`, `line`, `name` | `{kind, info}`: what the include flow says about an "undefined variable" (`inherited`, `maybe`, `missing`, `drop`, `keep`) |
 | `variable_origin` | `path`, `line`, `name` | `{kind, info}`: `own`, `inherited`, `maybe`, `missing`, `unknown`, `undefined`; `info` is `{file, line}`, or the number of includers for `missing` |
+| `variable_coverage` | `path`, `line`, `name` | `{state, complete, truncated, contexts, defined, undefined, unknown}`: the include contexts compared (see below) |
 | `resolve_include` | `path`, `line` | `{includes: [{col, scope, known, vague, targets: [{file, label}]}]}` |
 | `include_tree` | `path`, `depth` | `{tree: {includes, included_by}}`; a node is `{file, label, line, more, children}` |
 | `refine` | `path`, `diagnostics`, `hint` | `{diagnostics}`: P1008 sorted by the include flow, plus the includers hint; works before the index is ready and without a mapping file |
 | `shutdown` | | `{}` |
 
 Lines and columns are 0-based in the protocol. See `crates/include-daemon/src/handlers.rs`.
+
+`variable_coverage` is an addition to protocol 1 (`variable_origin` and `classify` are unchanged, so an old client keeps working; a
+client that needs the new method gets a daemon from the same build, as the binary's modification time is checked). The result:
+
+- `state`: `all_defined`, `partial`, `none_defined`, `indeterminate`, `no_includers` or `not_applicable`
+- `complete`: false when some context could not be judged; `truncated`: the depth limit or the budget was hit
+- `contexts`: `{total, defined, defined_possible, undefined, undefined_confirmed, unknown}`, exact counts of include contexts
+- `defined`, `undefined`, `unknown`: the first routes of each kind (`undefined` has the confirmed ones first). A route is
+  `{hops, label, outcome, detail}`: `hops` are `{file, line, col, scope, label}` from the include statement that pulls the file in
+  to the one where the route ends (`scope` is not 0 inside a function), `label` is the weakest label on the route, `outcome` is
+  `defined` (`detail` is `{file, line}` of the definition), `undefined`, or `unknown` (`detail.reason` is `unresolved_include`,
+  `too_many_includers`, `cycle`, `depth_limit` or `budget`)
+
+`refine` adds the same information to a P1008 that it demotes to a hint (see [Include contexts](#include-contexts)).
 
 ## Performance
 
@@ -367,7 +452,7 @@ the daemon and MCP tests on the oldest supported compiler. The few `allow`s in t
 | `php-include-lsp` | the entry point and the LSP proxy (`proxy.rs`), and `init` (`init.rs`) |
 | `include-daemon` | the resident daemon: `repo.rs` (the build), `handlers.rs` (the methods and the reply shape), `refine.rs` (the diagnostics) |
 | `include-client` | the client of the daemon: starts it, replaces an outdated one, sends requests; also the protocol number and the runtime directory |
-| `include-index` | the reverse include index, the variable flow (`classify`, `origin`) and the include trees |
+| `include-index` | the reverse include index, the variable flow (`classify`, `origin`), the include contexts (`coverage`, in `coverage.rs`) and the include trees |
 | `include-resolver` | the mapping file and the include expression resolver |
 | `php-scope` | variable scopes, variable definitions and include statements of a PHP file, from its tree-sitter syntax tree |
 | `include-mcp` | the MCP server for the include index (`php-include-mcp`) |
@@ -392,6 +477,14 @@ uv run test/index_parity.py  ROOT    > py.txt;  target/release/index_probe ROOT 
 
 `index_probe` takes `PROBE_THREADS` (the number of threads of the parse, 0 for one per CPU) and `PROBE_PARSE_ONLY`.
 
+`classify`, `origin`, the includers, the targets and the trees are the ported behaviour, and the parity checks cover exactly those:
+the include contexts (`coverage`, the `variable_coverage` method and the extra text of `refine`) are new in Rust and have no Python
+counterpart, so they are an intended difference and are not part of the diffs. They do not change what the ported functions return
+(the parity diff of a fixture and of a real repository of about 900 files stays empty); the Rust unit tests of `coverage.rs` and the daemon and
+MCP tests are what cover them. `PROBE_COVERAGE=1 index_probe ROOT` prints the contexts of the variables of every file, with the
+time they took (`PROBE_COVERAGE_INHERITED=1` asks about the variables that the includers define, which is what a template raises);
+its output is not compared with anything.
+
 ### Before anything is published
 
 Run `scripts/check-publishable.sh` (it needs `gitleaks` and `ripgrep`). It scans the tree and the whole history with gitleaks
@@ -404,8 +497,8 @@ there the names of whatever repository the tools were developed against: nothing
 ## Tests
 
 ```sh
-cargo test --workspace                       # the unit tests (the glob matcher, the layout of init's output, the scope reader, ...)
-test/daemon_test.py                          # the daemon: provisional answers during the build, lookups, watcher, replacement, idle exit
+cargo test --workspace                       # the unit tests (the glob matcher, the layout of init's output, the scope reader, the include contexts, ...)
+test/daemon_test.py                          # the daemon: provisional answers during the build, lookups, include contexts, watcher, replacement, idle exit
 test/mcp_test.py                             # the MCP server over stdio, including a provisional answer
 test/proxy_test.py <plugin dir> <scenario.json>   # the LSP proxy on a real repository: what it answers itself and what it passes through
 test/diag.py <root> <file>...                # diagnostics per code through the proxy (FULL=1 lists all, SAMPLE=1 shows examples)

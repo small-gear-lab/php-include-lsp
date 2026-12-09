@@ -35,6 +35,101 @@ fn walk(node: &Node, which: &str, depth: usize, path: &str) {
 	}
 }
 
+/// `PROBE_ONLY=path:line:name` (1-based line): one query, timed twice. `PROBE_COVERAGE_INHERITED`: the variables that the includers
+/// of every 20th file define (the questions that a template raises), with the time of `classify` for comparison. Otherwise: the
+/// variables that every file defines at file level.
+fn coverage_probe(index: &Index) {
+	if let Ok(one) = std::env::var("PROBE_ONLY") {
+		let mut parts = one.rsplitn(3, ':');
+		let (name, line, path) = (
+			parts.next().unwrap_or(""),
+			parts.next().unwrap_or("1"),
+			parts.next().unwrap_or(""),
+		);
+		let line = line.parse::<usize>().unwrap_or(1).saturating_sub(1);
+		for pass in 1..=2 {
+			let t = Instant::now();
+			let c = index.coverage(path, line, name, false);
+			eprintln!(
+				"pass {pass}: {:?} {} unknown={}",
+				t.elapsed(),
+				c.state.as_str(),
+				c.unknown
+			);
+		}
+		return;
+	}
+	let inherited = std::env::var_os("PROBE_COVERAGE_INHERITED").is_some();
+	let mut files = index.list_files();
+	files.sort();
+	let (mut queries, mut slowest) = (0_u32, (Duration::ZERO, String::new()));
+	let (mut classify_time, mut coverage_time) = (Duration::ZERO, Duration::ZERO);
+	let started = Instant::now();
+	for path in files.iter().step_by(if inherited { 20 } else { 1 }) {
+		// (line, name) of the questions
+		let mut asks: Vec<(usize, String)> = Vec::new();
+		if inherited {
+			let mut names = std::collections::BTreeSet::new();
+			for r in index.includers_of(path) {
+				for (scope, name) in index.get_parse(&r.src).defs.keys() {
+					if *scope == r.inc.scope {
+						names.insert(name.clone());
+					}
+				}
+			}
+			asks.extend(
+				names
+					.into_iter()
+					.take(40)
+					.map(|name| (usize::MAX / 2, name)),
+			);
+		} else {
+			let parsed = index.get_parse(path);
+			let mut defs: Vec<_> = parsed
+				.defs
+				.iter()
+				.filter(|((scope, _), _)| *scope == 0)
+				.collect();
+			defs.sort();
+			asks.extend(
+				defs
+					.into_iter()
+					.map(|((_, name), row)| (*row, name.clone())),
+			);
+		}
+		for (line, name) in asks {
+			if inherited {
+				let t = Instant::now();
+				let _ = index.classify(path, line, &name);
+				classify_time += t.elapsed();
+			}
+			let t = Instant::now();
+			let c = index.coverage(path, line, &name, false);
+			let took = t.elapsed();
+			coverage_time += took;
+			queries += 1;
+			if took > slowest.0 {
+				slowest = (took, format!("{path}:{} ${name}", line.saturating_add(1)));
+			}
+			println!(
+				"V|{path}|{line}|{name}|{}|{}|{}|{}|{}|{}",
+				c.state.as_str(),
+				c.defined,
+				c.undefined,
+				c.undefined_confirmed,
+				c.unknown,
+				u8::from(c.truncated)
+			);
+		}
+	}
+	eprintln!(
+		"coverage: {queries} queries in {:?} (coverage {coverage_time:?}, classify {classify_time:?}); slowest {:?} ({})",
+		started.elapsed(),
+		slowest.0,
+		slowest.1
+	);
+}
+
 fn main() {
 	let root = std::env::args().nth(1).expect("usage: index_probe ROOT");
 	let started = Instant::now();
@@ -52,6 +147,12 @@ fn main() {
 		parse_started.elapsed()
 	);
 	if std::env::var_os("PROBE_PARSE_ONLY").is_some() {
+		return;
+	}
+	if std::env::var_os("PROBE_COVERAGE").is_some() {
+		// not part of the parity check (the Python code has no counterpart): the include contexts of variables, with the time
+		// they took
+		coverage_probe(&index);
 		return;
 	}
 	let mut timing = [Duration::ZERO; 4];

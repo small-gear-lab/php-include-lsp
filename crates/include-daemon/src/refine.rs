@@ -2,12 +2,13 @@
 
 use std::{
 	collections::HashMap,
+	fmt::Write as _,
 	fs,
 	os::unix::fs::MetadataExt,
 	sync::{Arc, LazyLock, Mutex},
 };
 
-use include_index::{Flow, Index};
+use include_index::{Coverage, Flow, Index, Outcome, Route, State};
 use include_resolver::{Label, relpath};
 use php_scope::Parsed;
 use regex::Regex;
@@ -46,6 +47,135 @@ fn in_global_scope(path: &str, line: usize) -> bool {
 	php_scope::scope_at(&parsed.scopes, line) == 0
 }
 
+/// `file:line` of the include statement where a route ends, with the statements it came through (1-based lines).
+fn route_text(route: &Route, rel: &dyn Fn(&str) -> String) -> String {
+	let at = |hop: &include_index::Hop| format!("{}:{}", rel(&hop.file), hop.line + 1);
+	let Some(last) = route.hops.last() else {
+		return "(the file itself)".to_owned();
+	};
+	let mut text = at(last);
+	if last.scope != 0 {
+		text.push_str(" (inside a function)");
+	}
+	if route.hops.len() > 1 {
+		let via: Vec<String> = route.hops[..route.hops.len() - 1].iter().map(at).collect();
+		let _ = write!(text, " via {}", via.join(", "));
+	}
+	if route.label != Label::Exact {
+		let _ = write!(text, " [{}]", route.label.as_str());
+	}
+	text
+}
+
+/// What the include contexts add to the note of a demoted P1008: a list of the includers that may leave the variable
+/// undefined (shown only for routes of exact edges when some other context defines it), and what could not be analysed.
+/// Empty when every context defines it.
+fn coverage_note(c: &Coverage, name: &str, rel: &dyn Fn(&str) -> String) -> String {
+	const SHOWN: usize = 5;
+	let list = |routes: &[&Route], count: usize| {
+		let mut lines: Vec<String> = routes
+			.iter()
+			.take(SHOWN)
+			.map(|r| format!("\n    {}", route_text(r, rel)))
+			.collect();
+		if count > lines.len() {
+			lines.push(format!("\n    ... and {} more", count - lines.len()));
+		}
+		lines.concat()
+	};
+	let mut note = String::new();
+	if c.has_confirmed_gap() {
+		let confirmed: Vec<&Route> = c
+			.undefined_routes
+			.iter()
+			.filter(|r| r.label == Label::Exact)
+			.collect();
+		let _ = write!(
+			note,
+			"\n  ${name} is defined in {} of {} include contexts.\n  Possibly undefined when included from:{}",
+			c.defined,
+			c.total(),
+			list(&confirmed, c.undefined_confirmed)
+		);
+	}
+	let possible = c.undefined - c.undefined_confirmed;
+	if possible > 0 && c.defined > 0 {
+		let weak: Vec<&Route> = c
+			.undefined_routes
+			.iter()
+			.filter(|r| r.label != Label::Exact)
+			.collect();
+		let _ = write!(
+			note,
+			"\n  [possibly undefined through a candidate or dynamic include from:{}]",
+			list(&weak, possible)
+		);
+	}
+	if !c.complete && !matches!(c.state, State::NotApplicable) {
+		let why: Vec<&str> = c
+			.unknown_routes
+			.iter()
+			.filter_map(|r| match &r.outcome {
+				Outcome::Unknown(reason) => Some(reason.as_str()),
+				_ => None,
+			})
+			.collect();
+		let mut kinds: Vec<&str> = Vec::new();
+		for k in why {
+			if !kinds.contains(&k) {
+				kinds.push(k);
+			}
+		}
+		let _ = write!(
+			note,
+			"\n  [{} of {} include contexts could not be analysed: {}]",
+			c.unknown,
+			c.total(),
+			kinds.join(", ")
+		);
+	}
+	note
+}
+
+/// What the include flow says about "undefined variable `name`" at `line`: the text to add to the message (empty for none),
+/// and the severity of `d` when it changes. `None`: the diagnostic is dropped.
+///
+/// A flow that finds a definition demotes the diagnostic to a hint, which is the end of it for `classify` (one path is
+/// enough). The include contexts are then looked at one by one (`Index::coverage`): when some of them define the variable
+/// and others, reached through exact edges only, leave it undefined, the diagnostic becomes a warning that names them.
+fn flow_note(
+	ix: &Index,
+	path: &str,
+	line: usize,
+	name: &str,
+	d: &mut Value,
+	rel: &dyn Fn(&str) -> String,
+) -> Option<String> {
+	let mut note = match ix.classify(path, line, name) {
+		Flow::Drop => return None,
+		Flow::Inherited(file, l) => {
+			d["severity"] = json!(4);
+			format!("  [defined via include flow: {}:{}]", rel(&file), l + 1)
+		}
+		Flow::Maybe(file, l) => {
+			d["severity"] = json!(4);
+			format!(
+				"  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {}:{}]",
+				rel(&file),
+				l + 1
+			)
+		}
+		Flow::Missing(n) => return Some(format!("  [not defined in any of the {n} includers]")),
+		_ => return Some(String::new()),
+	};
+	let coverage = ix.coverage(path, line, name, false);
+	if coverage.has_confirmed_gap() {
+		d["severity"] = json!(2);
+	}
+	note.push_str(&coverage_note(&coverage, name, rel));
+	Some(note)
+}
+
 /// The new diagnostics (LSP objects). `index` is the index of the file's repository and `ready` whether its edges are all in
 /// (both absent without a mapping file). Until then the global-scope P1008 are dropped, like Intelephense's "local" setting.
 pub fn refine(
@@ -75,28 +205,10 @@ pub fn refine(
 					}
 				}
 				(Some(ix), Some(m)) => {
-					let note = match ix.classify(path, line, &m[1]) {
-						Flow::Drop => continue,
-						Flow::Inherited(file, l) => {
-							d["severity"] = json!(4);
-							Some(format!(
-								"  [defined via include flow: {}:{}]",
-								rel(&file),
-								l + 1
-							))
-						}
-						Flow::Maybe(file, l) => {
-							d["severity"] = json!(4);
-							Some(format!(
-								"  [possibly defined by a candidate includer (dynamic include or wrapper alternate): {}:{}]",
-								rel(&file),
-								l + 1
-							))
-						}
-						Flow::Missing(n) => Some(format!("  [not defined in any of the {n} includers]")),
-						_ => None,
+					let Some(note) = flow_note(ix, path, line, &m[1], &mut d, &rel) else {
+						continue;
 					};
-					if let Some(note) = note {
+					if !note.is_empty() {
 						d["message"] = json!(format!("{message}{note}"));
 					}
 				}
