@@ -6,13 +6,41 @@
   php-include-lsp daemon         the resident daemon (normally started on demand by lsp / mcp)
   php-include-lsp ensure         make sure an up-to-date daemon is running (for editor clients)
   php-include-lsp init [args]    generate the mapping file of a repository (see php-include-lsp-init --help)
+  php-include-lsp lsp-mcp --workspace DIR [args]
+                                 read-only MCP server (stdio) for definition / references / hover / diagnostics, for clients
+                                 without LSP support (Codex). Needs `cargo build --release`. See README.
 
 Without a subcommand the arguments are those of `lsp` (so that existing `.lsp.json` files keep working).
 """
-import os, sys
+import os, shutil, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+def run_lsp_mcp(args):
+    """Run the Rust MCP adapter, filling in the settings a client such as Codex does not pass."""
+    binary = os.path.join(HERE, '..', 'target', 'release', 'php-lsp-mcp')
+    if not os.access(binary, os.X_OK):
+        sys.stderr.write('php-include-lsp: %s is missing; run `cargo build --release` in %s\n' % (os.path.normpath(binary), os.path.normpath(os.path.join(HERE, '..'))))
+        return 1
+    env = dict(os.environ)
+    intelephense = env.get('INTELEPHENSE_BIN') or shutil.which('intelephense') or os.path.expanduser('~/.npm-global/bin/intelephense')
+    if os.path.exists(intelephense):
+        env['INTELEPHENSE_BIN'] = intelephense
+        env['PATH'] = os.path.dirname(intelephense) + os.pathsep + env.get('PATH', '')  # the script starts with `#!/usr/bin/env node`
+    before, after = (args[:args.index('--')], args[args.index('--') + 1:]) if '--' in args else (list(args), [])
+    def has(flag):
+        return any(a == flag or a.startswith(flag + '=') for a in before)
+    licence = os.path.expanduser('~/.config/intelephense/licence.txt')
+    if not has('--lsp-command'):
+        before += ['--lsp-command', os.path.join(HERE, 'php-include-lsp')]
+    if not has('--storage-path'):
+        before += ['--storage-path', os.path.expanduser('~/.cache/php-lsp-mcp')]
+    if not has('--licence-key') and os.path.exists(licence):
+        before += ['--licence-key', licence]
+    if not after:
+        after = ['lsp', '--stdio']
+    os.execve(binary, [binary] + before + ['--'] + after, env)
 
 def main(argv):
     cmd = argv[0] if argv else ''
@@ -30,6 +58,8 @@ def main(argv):
         import daemon_client
         daemon_client.ensure()
         return 0
+    if cmd == 'lsp-mcp':
+        return run_lsp_mcp(rest)
     if cmd == 'init':
         os.execv(sys.executable, [sys.executable, os.path.join(HERE, 'php-include-lsp-init')] + rest)
     if cmd == 'lsp':

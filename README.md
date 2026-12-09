@@ -57,6 +57,25 @@ The proxy reads its configuration from `$CLAUDE_PLUGIN_ROOT` (set by Claude Code
 
 The Intelephense binary is `$INTELEPHENSE_BIN`, or `intelephense` on `PATH`.
 
+## Codex (MCP adapter)
+
+Codex has no LSP support, so `crates/lsp-mcp` (a Rust workspace; `php-lsp-mcp`) turns the proxy into a read-only MCP server with the tools
+`references`, `definition`, `hover`, `document_symbols`, `workspace_symbol` and `diagnostics`. It opens only the files a call asks
+about (a generic LSP-to-MCP bridge opened every file of the workspace, and the language server died). `references` takes a symbol
+name, or a position; a position of line 1, column 1 returns the files that include that file.
+
+```sh
+cargo build --release          # target/release/php-lsp-mcp
+codex mcp add php-lsp --env CLAUDE_PLUGIN_ROOT=<dir with .lsp.json> -- \
+  /path/to/bin/php-include-lsp lsp-mcp --workspace <repository>/webroot
+```
+
+`lsp-mcp` fills in `INTELEPHENSE_BIN` / `PATH`, the licence file (`~/.config/intelephense/licence.txt`) and a separate index
+directory (`~/.cache/php-lsp-mcp`, so that it does not collide with another Intelephense). `CLAUDE_PLUGIN_ROOT` is still needed: the proxy
+reads `.lsp.json` and `proxy.json` from it.
+
+The include index tools (`who_includes`, `include_tree`, ...) are a separate MCP server: `php-include-lsp mcp`.
+
 ## The mapping file
 
 `include ROOT_PATH . 'check.php'` cannot be followed unless `ROOT_PATH` is known. Put `.intelephense-inject.json` at the root of the

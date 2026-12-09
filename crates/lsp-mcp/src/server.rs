@@ -1,0 +1,290 @@
+//! MCP のツール定義。読み取りだけ（書き換え系のツールは持たない）。
+
+use std::{path::Path, sync::Arc};
+
+use rmcp::{
+	ErrorData as McpError, ServerHandler,
+	handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+	model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use lsp_client::{LspClient, uri_to_path};
+
+const DEFAULT_LIMIT: usize = 300;
+
+#[derive(Clone)]
+pub struct PhpLspServer {
+	client: Arc<LspClient>,
+	tool_router: ToolRouter<Self>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PositionArgs {
+	/// ファイルのパス（絶対パス、またはワークスペースからの相対パス）
+	file: String,
+	/// 行番号（1 始まり）
+	line: u32,
+	/// 桁番号（1 始まり）
+	column: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ReferencesArgs {
+	/// シンボル名（関数・クラス・メソッド名）。指定すると、位置の指定は要らない
+	symbol: Option<String>,
+	/// ファイルのパス（symbol を指定しないとき）
+	file: Option<String>,
+	/// 行番号（1 始まり。symbol を指定しないとき）
+	line: Option<u32>,
+	/// 桁番号（1 始まり。symbol を指定しないとき）
+	column: Option<u32>,
+	/// 返す件数の上限。省略時は 300
+	limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct QueryArgs {
+	/// シンボル名（部分一致）
+	query: String,
+	/// 返す件数の上限。省略時は 300
+	limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FileArgs {
+	/// ファイルのパス（絶対パス、またはワークスペースからの相対パス）
+	file: String,
+}
+
+fn internal_error(error: impl std::fmt::Display) -> McpError {
+	McpError::internal_error(error.to_string(), None)
+}
+
+fn text_result(text: String) -> Result<CallToolResult, McpError> {
+	Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+fn kind_name(kind: i64) -> &'static str {
+	match kind {
+		2 => "namespace",
+		5 => "class",
+		6 => "method",
+		7 => "property",
+		8 => "field",
+		9 => "constructor",
+		10 => "enum",
+		11 => "interface",
+		12 => "function",
+		13 => "variable",
+		14 => "constant",
+		_ => "symbol",
+	}
+}
+
+fn relative(path: &str, root: &Path) -> String {
+	Path::new(path).strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Location または LocationLink を `相対パス:行:桁` にする。
+fn format_location(location: &Value, root: &Path) -> Option<String> {
+	let (uri, range) = match location.get("uri") {
+		Some(uri) => (uri.as_str()?, location.get("range")?),
+		None => (location.get("targetUri")?.as_str()?, location.get("targetSelectionRange").or_else(|| location.get("targetRange"))?),
+	};
+	let line = range["start"]["line"].as_u64()? + 1;
+	let column = range["start"]["character"].as_u64()? + 1;
+	Some(format!("{}:{line}:{column}", relative(&uri_to_path(uri), root)))
+}
+
+fn format_locations(value: &Value, root: &Path, limit: usize) -> String {
+	let list: Vec<Value> = match value {
+		Value::Array(items) => items.clone(),
+		Value::Null => vec![],
+		other => vec![other.clone()],
+	};
+	let total = list.len();
+	let mut lines: Vec<String> = list.iter().filter_map(|l| format_location(l, root)).take(limit).collect();
+	if total > limit {
+		lines.push(format!("（{total} 件のうち、先頭の {limit} 件だけ表示）"));
+	}
+	if lines.is_empty() {
+		return "見つからなかった".to_owned();
+	}
+	format!("{total} 件\n{}", lines.join("\n"))
+}
+
+fn hover_text(value: &Value) -> String {
+	fn one(v: &Value) -> String {
+		match v {
+			Value::String(s) => s.clone(),
+			Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or("").to_owned(),
+			Value::Array(items) => items.iter().map(one).collect::<Vec<_>>().join("\n\n"),
+			_ => String::new(),
+		}
+	}
+	let text = one(&value["contents"]);
+	if text.trim().is_empty() { "情報がなかった".to_owned() } else { text }
+}
+
+/// ファイルの `line0` 行目（0 始まり）で `name` が始まる桁（0 始まり、UTF-16 の単位）。
+async fn name_column(path: &str, line0: usize, name: &str) -> Option<usize> {
+	let text = tokio::fs::read_to_string(path).await.ok()?;
+	let line = text.lines().nth(line0)?;
+	let byte_index = line.find(name)?;
+	Some(line[..byte_index].encode_utf16().count())
+}
+
+impl PhpLspServer {
+	pub fn new(client: Arc<LspClient>) -> Self {
+		Self { client, tool_router: Self::php_lsp_tool_router() }
+	}
+
+	fn position_params(uri: &str, line: u32, column: u32) -> Value {
+		json!({"textDocument": {"uri": uri}, "position": {"line": line.saturating_sub(1), "character": column.saturating_sub(1)}})
+	}
+}
+
+#[rmcp::tool_router(router = php_lsp_tool_router, vis = "pub(crate)")]
+impl PhpLspServer {
+	#[rmcp::tool(
+		description = "シンボル（関数・クラス・メソッド）の参照元を返す。symbol に名前を渡すか、file + line + column で位置を渡す（行・桁は 1 始まり）。ファイルの 1 行 1 桁を指すと、そのファイルを include しているファイルの一覧を返す"
+	)]
+	async fn references(&self, Parameters(args): Parameters<ReferencesArgs>) -> Result<CallToolResult, McpError> {
+		let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
+		self.client.wait_ready().await;
+		let (uri, line, column) = if let Some(symbol) = args.symbol.as_deref() {
+			let found = self.client.request("workspace/symbol", json!({"query": symbol})).await.map_err(internal_error)?;
+			let list = found.as_array().cloned().unwrap_or_default();
+			let pick = list.iter().find(|s| s["name"].as_str() == Some(symbol)).or_else(|| list.first());
+			let Some(pick) = pick else {
+				return text_result(format!("シンボルが見つからなかった: {symbol}"));
+			};
+			let uri = pick["location"]["uri"].as_str().unwrap_or_default().to_owned();
+			let start = &pick["location"]["range"]["start"];
+			let path = uri_to_path(&uri);
+			self.client.ensure_open(Path::new(&path)).await.map_err(internal_error)?;
+			let line0 = start["line"].as_u64().unwrap_or(0) as usize;
+			let mut column0 = start["character"].as_u64().unwrap_or(0) as usize;
+			// シンボルの範囲の開始は `function` などの先頭を指すため、同じ行の中の名前の位置に直す
+			if let Some(found) = name_column(&path, line0, symbol).await {
+				column0 = found;
+			}
+			(uri, line0 as u32 + 1, column0 as u32 + 1)
+		} else {
+			let (Some(file), Some(line), Some(column)) = (args.file.as_deref(), args.line, args.column) else {
+				return Err(McpError::invalid_params("symbol、または file + line + column を指定する", None));
+			};
+			(self.client.ensure_open(Path::new(file)).await.map_err(internal_error)?, line, column)
+		};
+		let mut params = Self::position_params(&uri, line, column);
+		params["context"] = json!({"includeDeclaration": true});
+		let result = self.client.request("textDocument/references", params).await.map_err(internal_error)?;
+		text_result(format_locations(&result, self.client.root(), limit))
+	}
+
+	#[rmcp::tool(description = "シンボルの定義の場所を返す。file + line + column で位置を渡す（行・桁は 1 始まり）")]
+	async fn definition(&self, Parameters(args): Parameters<PositionArgs>) -> Result<CallToolResult, McpError> {
+		self.client.wait_ready().await;
+		let uri = self.client.ensure_open(Path::new(&args.file)).await.map_err(internal_error)?;
+		let result = self
+			.client
+			.request("textDocument/definition", Self::position_params(&uri, args.line, args.column))
+			.await
+			.map_err(internal_error)?;
+		text_result(format_locations(&result, self.client.root(), DEFAULT_LIMIT))
+	}
+
+	#[rmcp::tool(description = "位置にあるシンボルの型・説明を返す。file + line + column で位置を渡す（行・桁は 1 始まり）")]
+	async fn hover(&self, Parameters(args): Parameters<PositionArgs>) -> Result<CallToolResult, McpError> {
+		self.client.wait_ready().await;
+		let uri = self.client.ensure_open(Path::new(&args.file)).await.map_err(internal_error)?;
+		let result = self
+			.client
+			.request("textDocument/hover", Self::position_params(&uri, args.line, args.column))
+			.await
+			.map_err(internal_error)?;
+		text_result(hover_text(&result))
+	}
+
+	#[rmcp::tool(description = "ファイルの中のシンボル（関数・クラス・メソッド・定数など）を一覧にする")]
+	async fn document_symbols(&self, Parameters(args): Parameters<FileArgs>) -> Result<CallToolResult, McpError> {
+		self.client.wait_ready().await;
+		let uri = self.client.ensure_open(Path::new(&args.file)).await.map_err(internal_error)?;
+		let result = self
+			.client
+			.request("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}))
+			.await
+			.map_err(internal_error)?;
+		let lines: Vec<String> = result
+			.as_array()
+			.map(|items| {
+				items
+					.iter()
+					.map(|s| {
+						let range = if s.get("location").is_some() { &s["location"]["range"] } else { &s["range"] };
+						format!("{}:{} {} {}", range["start"]["line"].as_u64().unwrap_or(0) + 1, range["start"]["character"].as_u64().unwrap_or(0) + 1, kind_name(s["kind"].as_i64().unwrap_or(0)), s["name"].as_str().unwrap_or(""))
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+		text_result(if lines.is_empty() { "シンボルがなかった".to_owned() } else { lines.join("\n") })
+	}
+
+	#[rmcp::tool(description = "ワークスペース全体から、名前（部分一致）でシンボルを探す")]
+	async fn workspace_symbol(&self, Parameters(args): Parameters<QueryArgs>) -> Result<CallToolResult, McpError> {
+		self.client.wait_ready().await;
+		let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
+		let result = self.client.request("workspace/symbol", json!({"query": args.query})).await.map_err(internal_error)?;
+		let list = result.as_array().cloned().unwrap_or_default();
+		let total = list.len();
+		let mut lines: Vec<String> = list
+			.iter()
+			.filter_map(|s| {
+				let place = format_location(&s["location"], self.client.root())?;
+				Some(format!("{} {} {place}", kind_name(s["kind"].as_i64().unwrap_or(0)), s["name"].as_str().unwrap_or("")))
+			})
+			.take(limit)
+			.collect();
+		if total > limit {
+			lines.push(format!("（{total} 件のうち、先頭の {limit} 件だけ表示）"));
+		}
+		text_result(if lines.is_empty() { "見つからなかった".to_owned() } else { format!("{total} 件\n{}", lines.join("\n")) })
+	}
+
+	#[rmcp::tool(description = "ファイルの診断（警告・エラー）を返す")]
+	async fn diagnostics(&self, Parameters(args): Parameters<FileArgs>) -> Result<CallToolResult, McpError> {
+		let uri = self.client.ensure_open(Path::new(&args.file)).await.map_err(internal_error)?;
+		let result = self.client.diagnostics(&uri).await;
+		let lines: Vec<String> = result
+			.as_array()
+			.map(|items| {
+				items
+					.iter()
+					.map(|d| {
+						format!(
+							"{}:{} [{} {}] {}",
+							d["range"]["start"]["line"].as_u64().unwrap_or(0) + 1,
+							d["range"]["start"]["character"].as_u64().unwrap_or(0) + 1,
+							match d["severity"].as_i64() { Some(1) => "error", Some(2) => "warning", Some(3) => "info", _ => "hint" },
+							d["code"].as_str().map(str::to_owned).or_else(|| d["code"].as_i64().map(|c| c.to_string())).unwrap_or_default(),
+							d["message"].as_str().unwrap_or("")
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+		text_result(if lines.is_empty() { "診断はなかった".to_owned() } else { lines.join("\n") })
+	}
+}
+
+#[rmcp::tool_handler(router = self.tool_router)]
+impl ServerHandler for PhpLspServer {
+	fn get_info(&self) -> ServerConfig {
+		ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+			.with_instructions("PHP（Intelephense）の定義・参照・型・診断を返す、読み取り専用のサーバー。最初の問い合わせは、索引ができるまで待つので時間がかかる。")
+			.with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
+	}
+}
