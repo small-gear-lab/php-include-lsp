@@ -18,7 +18,12 @@ pub const MAX_CANDIDATES: usize = 30;
 // What follows `include`. Anything wrapped in Class::method( or ->method( (nested wrappers and call chains included)
 // is skipped, and the expression inside is read.
 const WRAP: &str = r"[A-Za-z_]\w*(?:(?:::|->)[A-Za-z_]\w*\(\s*\)\s*)*(?:::|->)[A-Za-z_]\w*\(\s*";
-static STMT: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"\b(?:include|require)(?:_once)?\b\s*\(?\s*(?:{WRAP})*")).unwrap());
+static STMT: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(&format!(
+		r"\b(?:include|require)(?:_once)?\b\s*\(?\s*(?:{WRAP})*"
+	))
+	.unwrap()
+});
 const DIRNAME: &str = r"((?:dirname\s*\(\s*)*(?:__DIR__|__FILE__)(?:\s*,\s*\d+)?(?:\s*\))*)";
 static PART: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(&format!(
@@ -26,7 +31,8 @@ static PART: LazyLock<Regex> = LazyLock::new(|| {
 	))
 	.unwrap()
 });
-static INTERP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\$[^}]*\}|\$[A-Za-z_]\w*(?:\[[^\]]*\]|->\w+)*").unwrap());
+static INTERP: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r"\{\$[^}]*\}|\$[A-Za-z_]\w*(?:\[[^\]]*\]|->\w+)*").unwrap());
 static LEVELS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s*(\d+)").unwrap());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +81,13 @@ pub fn normpath(path: &str) -> String {
 	if path.is_empty() {
 		return ".".to_owned();
 	}
-	let initial = if path.starts_with("//") && !path.starts_with("///") { 2 } else if path.starts_with('/') { 1 } else { 0 };
+	let initial = if path.starts_with("//") && !path.starts_with("///") {
+		2
+	} else if path.starts_with('/') {
+		1
+	} else {
+		0
+	};
 	let mut comps: Vec<&str> = Vec::new();
 	for comp in path.split('/') {
 		if comp.is_empty() || comp == "." {
@@ -88,14 +100,20 @@ pub fn normpath(path: &str) -> String {
 		}
 	}
 	let joined = format!("{}{}", "/".repeat(initial), comps.join("/"));
-	if joined.is_empty() { ".".to_owned() } else { joined }
+	if joined.is_empty() {
+		".".to_owned()
+	} else {
+		joined
+	}
 }
 
 fn abspath(path: &str) -> String {
 	if path.starts_with('/') {
 		return normpath(path);
 	}
-	let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+	let cwd = std::env::current_dir()
+		.map(|p| p.to_string_lossy().into_owned())
+		.unwrap_or_default();
 	normpath(&py_join(&cwd, path))
 }
 
@@ -111,16 +129,36 @@ fn py_join(a: &str, b: &str) -> String {
 
 fn dirname(path: &str) -> String {
 	let head = &path[..path.rfind('/').map_or(0, |i| i + 1)];
-	if !head.is_empty() && head.chars().any(|c| c != '/') { head.trim_end_matches('/').to_owned() } else { head.to_owned() }
+	if !head.is_empty() && head.chars().any(|c| c != '/') {
+		head.trim_end_matches('/').to_owned()
+	} else {
+		head.to_owned()
+	}
 }
 
 pub fn relpath(path: &str, start: &str) -> String {
-	let start_list: Vec<String> = abspath(start).split('/').filter(|c| !c.is_empty()).map(str::to_owned).collect();
-	let path_list: Vec<String> = abspath(path).split('/').filter(|c| !c.is_empty()).map(str::to_owned).collect();
-	let common = start_list.iter().zip(&path_list).take_while(|(a, b)| a == b).count();
+	let start_list: Vec<String> = abspath(start)
+		.split('/')
+		.filter(|c| !c.is_empty())
+		.map(str::to_owned)
+		.collect();
+	let path_list: Vec<String> = abspath(path)
+		.split('/')
+		.filter(|c| !c.is_empty())
+		.map(str::to_owned)
+		.collect();
+	let common = start_list
+		.iter()
+		.zip(&path_list)
+		.take_while(|(a, b)| a == b)
+		.count();
 	let mut rel: Vec<String> = vec!["..".to_owned(); start_list.len() - common];
 	rel.extend(path_list[common..].iter().cloned());
-	if rel.is_empty() { ".".to_owned() } else { rel.join("/") }
+	if rel.is_empty() {
+		".".to_owned()
+	} else {
+		rel.join("/")
+	}
 }
 
 fn is_file(path: &str) -> bool {
@@ -153,7 +191,11 @@ pub fn find_config(file_path: &str) -> Option<(String, Value)> {
 fn string_map(value: Option<&Value>) -> HashMap<String, String> {
 	value
 		.and_then(Value::as_object)
-		.map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect())
+		.map(|o| {
+			o.iter()
+				.filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+				.collect()
+		})
 		.unwrap_or_default()
 }
 
@@ -162,8 +204,20 @@ pub fn constants_for(root: &str, cfg: &Value, file_path: &str) -> HashMap<String
 	let mut consts = string_map(cfg.get("constants"));
 	let rel = relpath(&abspath(file_path), root);
 	let mut best: Option<(String, &Value)> = None;
-	for scope in cfg.get("scopes").and_then(Value::as_array).into_iter().flatten() {
-		let prefix = format!("{}/", scope.get("path").and_then(Value::as_str).unwrap_or("").trim_end_matches('/'));
+	for scope in cfg
+		.get("scopes")
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+	{
+		let prefix = format!(
+			"{}/",
+			scope
+				.get("path")
+				.and_then(Value::as_str)
+				.unwrap_or("")
+				.trim_end_matches('/')
+		);
 		if rel.starts_with(&prefix) && best.as_ref().is_none_or(|(p, _)| prefix.len() > p.len()) {
 			best = Some((prefix, scope));
 		}
@@ -175,18 +229,28 @@ pub fn constants_for(root: &str, cfg: &Value, file_path: &str) -> HashMap<String
 }
 
 pub fn wrappers_of(cfg: &Value) -> Vec<Wrapper> {
-	cfg.get("wrappers")
+	cfg
+		.get("wrappers")
 		.and_then(Value::as_array)
 		.into_iter()
 		.flatten()
 		.map(|w| Wrapper {
-			matcher: w.get("match").and_then(Value::as_str).unwrap_or("").to_owned(),
+			matcher: w
+				.get("match")
+				.and_then(Value::as_str)
+				.unwrap_or("")
+				.to_owned(),
 			alternates: w
 				.get("alternates")
 				.and_then(Value::as_array)
 				.into_iter()
 				.flatten()
-				.filter_map(|pair| Some((pair.get(0)?.as_str()?.to_owned(), pair.get(1)?.as_str()?.to_owned())))
+				.filter_map(|pair| {
+					Some((
+						pair.get(0)?.as_str()?.to_owned(),
+						pair.get(1)?.as_str()?.to_owned(),
+					))
+				})
 				.collect(),
 		})
 		.collect()
@@ -196,7 +260,11 @@ impl Mapping {
 	/// The mapping for `file_path`. Empty (no root) when there is no mapping file.
 	pub fn for_file(file_path: &str) -> Self {
 		match find_config(file_path) {
-			Some((root, cfg)) => Self { constants: constants_for(&root, &cfg, file_path), wrappers: wrappers_of(&cfg), root: Some(root) },
+			Some((root, cfg)) => Self {
+				constants: constants_for(&root, &cfg, file_path),
+				wrappers: wrappers_of(&cfg),
+				root: Some(root),
+			},
 			None => Self::default(),
 		}
 	}
@@ -212,7 +280,13 @@ fn char_index(line: &str, byte: usize) -> usize {
 fn dir_of(expr: &str, file_path: &str) -> String {
 	let mut path = abspath(file_path);
 	let nested = expr.matches("dirname").count();
-	let levels = nested + LEVELS.captures(expr).ok().flatten().and_then(|c| c.get(1)?.as_str().parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1));
+	let levels = nested
+		+ LEVELS
+			.captures(expr)
+			.ok()
+			.flatten()
+			.and_then(|c| c.get(1)?.as_str().parse::<usize>().ok())
+			.map_or(0, |n| n.saturating_sub(1));
 	if expr.contains("__DIR__") {
 		path = dirname(&path);
 	}
@@ -242,7 +316,10 @@ fn parse(line: &str, stmt_end: usize, mapping: &Mapping, file_path: &str) -> Par
 	let mut dynamic = false;
 	while let Some(caps) = part_at(line, pos) {
 		if let Some(constant) = caps.get(1) {
-			match (mapping.constants.get(constant.as_str()), mapping.root.as_deref()) {
+			match (
+				mapping.constants.get(constant.as_str()),
+				mapping.root.as_deref(),
+			) {
 				(Some(value), Some(root)) => parts.push(py_join(root, value)),
 				_ => return Parsed::Unresolved,
 			}
@@ -292,7 +369,10 @@ fn with_alternates(root: &str, paths: Vec<String>, alternates: &[(String, String
 		}
 		for (from, to) in alternates {
 			if rel.contains(from.as_str()) {
-				let v = py_join(root, rel.replacen(from.as_str(), to, 1).trim_start_matches('/'));
+				let v = py_join(
+					root,
+					rel.replacen(from.as_str(), to, 1).trim_start_matches('/'),
+				);
 				if is_file(&v) && !out.contains(&v) {
 					out.push(v);
 				}
@@ -315,21 +395,43 @@ fn bases(file_path: &str, path: &str, root: Option<&str>) -> Vec<String> {
 }
 
 pub fn glob_files(pattern: &str) -> Vec<String> {
-	let options = glob::MatchOptions { case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: true };
+	let options = glob::MatchOptions {
+		case_sensitive: true,
+		require_literal_separator: true,
+		require_literal_leading_dot: true,
+	};
 	let mut hits: Vec<String> = glob::glob_with(pattern, options)
-		.map(|paths| paths.filter_map(Result::ok).map(|p| p.to_string_lossy().into_owned()).filter(|p| is_file(p)).collect())
+		.map(|paths| {
+			paths
+				.filter_map(Result::ok)
+				.map(|p| p.to_string_lossy().into_owned())
+				.filter(|p| is_file(p))
+				.collect()
+		})
 		.unwrap_or_default();
 	hits.sort();
 	hits
 }
 
-fn targets(file_path: &str, stmt_text: &str, path: &str, dynamic: bool, mapping: &Mapping) -> Vec<String> {
+fn targets(
+	file_path: &str,
+	stmt_text: &str,
+	path: &str,
+	dynamic: bool,
+	mapping: &Mapping,
+) -> Vec<String> {
 	if dynamic && only_wildcards(path) {
 		return Vec::new(); // only variables: nothing to go on
 	}
 	let mut out: Vec<String> = Vec::new();
 	for base in bases(file_path, path, mapping.root.as_deref()) {
-		let hits = if dynamic { glob_files(&base) } else if is_file(&base) { vec![base] } else { vec![] };
+		let hits = if dynamic {
+			glob_files(&base)
+		} else if is_file(&base) {
+			vec![base]
+		} else {
+			vec![]
+		};
 		for hit in hits {
 			if !out.contains(&hit) {
 				out.push(hit);
@@ -346,13 +448,22 @@ fn targets(file_path: &str, stmt_text: &str, path: &str, dynamic: bool, mapping:
 			}
 		}
 	}
-	if out.len() <= MAX_CANDIDATES { out } else { Vec::new() }
+	if out.len() <= MAX_CANDIDATES {
+		out
+	} else {
+		Vec::new()
+	}
 }
 
 /// Absolute paths of the existing files the include statement at `col` (0-based, in characters) of `line` points to
 /// (empty if it cannot be resolved). A variable in the expression becomes `*` and matching files are listed
 /// (empty if there are more than MAX_CANDIDATES). Literal relative paths resolve even without a mapping file.
-pub fn include_paths(file_path: &str, line: &str, col: usize, mapping: Option<&Mapping>) -> Vec<String> {
+pub fn include_paths(
+	file_path: &str,
+	line: &str,
+	col: usize,
+	mapping: Option<&Mapping>,
+) -> Vec<String> {
 	let owned;
 	let mapping = match mapping {
 		Some(m) => m,
@@ -391,7 +502,12 @@ pub fn scan_line(file_path: &str, line: &str, mapping: &Mapping) -> Vec<Statemen
 		let (end_byte, path, dynamic) = match parse(line, m.end(), mapping, file_path) {
 			Parsed::Expr(end, path, dynamic) => (end, path, dynamic),
 			_ => {
-				out.push(Statement { start, end: stmt_end, exact: vec![], patterns: vec![] });
+				out.push(Statement {
+					start,
+					end: stmt_end,
+					exact: vec![],
+					patterns: vec![],
+				});
 				continue;
 			}
 		};
@@ -406,20 +522,35 @@ pub fn scan_line(file_path: &str, line: &str, mapping: &Mapping) -> Vec<Statemen
 		}
 		if dynamic {
 			if only_wildcards(&path) {
-				out.push(Statement { start, end, exact: vec![], patterns: vec![] }); // only variables: nothing to go on
+				out.push(Statement {
+					start,
+					end,
+					exact: vec![],
+					patterns: vec![],
+				}); // only variables: nothing to go on
 				continue;
 			}
 			let mut patterns: Vec<String> = Vec::new();
 			for base in bases(file_path, &path, root) {
 				let mut candidates = vec![base.clone()];
-				candidates.extend(alts.iter().filter(|(from, _)| base.contains(from.as_str())).map(|(from, to)| base.replacen(from.as_str(), to, 1)));
+				candidates.extend(
+					alts
+						.iter()
+						.filter(|(from, _)| base.contains(from.as_str()))
+						.map(|(from, to)| base.replacen(from.as_str(), to, 1)),
+				);
 				for candidate in candidates {
 					if !patterns.contains(&candidate) {
 						patterns.push(candidate);
 					}
 				}
 			}
-			out.push(Statement { start, end, exact: vec![], patterns: patterns.into_iter().map(|p| (p, Label::Fuzzy)).collect() });
+			out.push(Statement {
+				start,
+				end,
+				exact: vec![],
+				patterns: patterns.into_iter().map(|p| (p, Label::Fuzzy)).collect(),
+			});
 			continue;
 		}
 		let mut exact: Vec<(String, Label)> = Vec::new();
@@ -430,7 +561,10 @@ pub fn scan_line(file_path: &str, line: &str, mapping: &Mapping) -> Vec<Statemen
 					for (from, to) in &alts {
 						let rel = format!("/{}", relpath(&base, root));
 						if rel.contains(from.as_str()) {
-							let v = py_join(root, rel.replacen(from.as_str(), to, 1).trim_start_matches('/'));
+							let v = py_join(
+								root,
+								rel.replacen(from.as_str(), to, 1).trim_start_matches('/'),
+							);
 							if is_file(&v) && !exact.contains(&(v.clone(), Label::Candidate)) {
 								exact.push((v, Label::Candidate));
 							}
@@ -440,7 +574,12 @@ pub fn scan_line(file_path: &str, line: &str, mapping: &Mapping) -> Vec<Statemen
 				break; // prefer the first base that finds something
 			}
 		}
-		out.push(Statement { start, end, exact, patterns: vec![] });
+		out.push(Statement {
+			start,
+			end,
+			exact,
+			patterns: vec![],
+		});
 	}
 	out
 }
@@ -471,14 +610,24 @@ mod tests {
 	fn dirname_forms() {
 		let root = std::env::temp_dir().join(format!("include-resolver-test-{}", std::process::id()));
 		let _ = fs::remove_dir_all(&root);
-		for f in ["batch/sub/job.php", "batch/x.php", "batch/sub/y.php", "batch/lib/z.php", "a.php", "batch/b/1.php"] {
+		for f in [
+			"batch/sub/job.php",
+			"batch/x.php",
+			"batch/sub/y.php",
+			"batch/lib/z.php",
+			"a.php",
+			"batch/b/1.php",
+		] {
 			let p = root.join(f);
 			fs::create_dir_all(p.parent().unwrap()).unwrap();
 			fs::write(p, "<?php\n").unwrap();
 		}
 		let root_s = root.to_string_lossy().into_owned();
 		let job = format!("{root_s}/batch/sub/job.php");
-		let mapping = Mapping { root: Some(root_s.clone()), ..Mapping::default() };
+		let mapping = Mapping {
+			root: Some(root_s.clone()),
+			..Mapping::default()
+		};
 		let scan = |line: &str| {
 			let statements = scan_line(&job, line, &mapping);
 			assert_eq!(statements.len(), 1, "{line}");
@@ -490,19 +639,58 @@ mod tests {
 			(exact, patterns)
 		};
 		let cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
-			("require_once dirname(__FILE__) . '/../x.php';", vec!["batch/x.php"], vec![]),
-			("include(__DIR__.'/y.php');", vec!["batch/sub/y.php"], vec![]),
-			("require dirname(dirname(__FILE__)).'/lib/z.php';", vec!["batch/lib/z.php"], vec![]),
-			("require dirname(__DIR__, 2) . '/a.php';", vec!["a.php"], vec![]),
-			("require dirname(__FILE__, 3) . '/a.php';", vec!["a.php"], vec![]),
-			("include dirname(__FILE__, 2) . \"/b/$n.php\";", vec![], vec!["batch/b/*.php"]),
+			(
+				"require_once dirname(__FILE__) . '/../x.php';",
+				vec!["batch/x.php"],
+				vec![],
+			),
+			(
+				"include(__DIR__.'/y.php');",
+				vec!["batch/sub/y.php"],
+				vec![],
+			),
+			(
+				"require dirname(dirname(__FILE__)).'/lib/z.php';",
+				vec!["batch/lib/z.php"],
+				vec![],
+			),
+			(
+				"require dirname(__DIR__, 2) . '/a.php';",
+				vec!["a.php"],
+				vec![],
+			),
+			(
+				"require dirname(__FILE__, 3) . '/a.php';",
+				vec!["a.php"],
+				vec![],
+			),
+			(
+				"include dirname(__FILE__, 2) . \"/b/$n.php\";",
+				vec![],
+				vec!["batch/b/*.php"],
+			),
 			("require __DIR__ . '/../nothing.php';", vec![], vec![]),
 		];
 		for (line, exact, patterns) in cases {
 			let (got_exact, got_patterns) = scan(line);
-			assert_eq!((got_exact, got_patterns), (exact.iter().map(|s| s.to_string()).collect::<Vec<_>>(), patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{line}");
+			assert_eq!(
+				(got_exact, got_patterns),
+				(
+					exact.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+					patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+				),
+				"{line}"
+			);
 		}
-		assert_eq!(include_paths(&job, "require_once dirname(__FILE__) . '/../x.php';", 3, Some(&mapping)), vec![format!("{root_s}/batch/x.php")]);
+		assert_eq!(
+			include_paths(
+				&job,
+				"require_once dirname(__FILE__) . '/../x.php';",
+				3,
+				Some(&mapping)
+			),
+			vec![format!("{root_s}/batch/x.php")]
+		);
 		let _ = fs::remove_dir_all(&root);
 	}
 }

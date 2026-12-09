@@ -2,7 +2,9 @@
 
 fn main() {
 	for path in std::env::args().skip(1) {
-		let Ok(bytes) = std::fs::read(&path) else { continue };
+		let Ok(bytes) = std::fs::read(&path) else {
+			continue;
+		};
 		let text = String::from_utf8_lossy(&bytes);
 		let result = php_scope::parse(text.as_bytes());
 		for (id, start, end) in &result.scopes {

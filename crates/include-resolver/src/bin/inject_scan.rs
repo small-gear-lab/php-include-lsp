@@ -5,10 +5,16 @@ use include_resolver::{Mapping, constants_for, find_config, scan_line, wrappers_
 
 fn main() {
 	for path in std::env::args().skip(1) {
-		let Ok(bytes) = std::fs::read(&path) else { continue };
+		let Ok(bytes) = std::fs::read(&path) else {
+			continue;
+		};
 		let text = String::from_utf8_lossy(&bytes);
 		let mapping = match find_config(&path) {
-			Some((root, cfg)) => Mapping { constants: constants_for(&root, &cfg, &path), wrappers: wrappers_of(&cfg), root: Some(root) },
+			Some((root, cfg)) => Mapping {
+				constants: constants_for(&root, &cfg, &path),
+				wrappers: wrappers_of(&cfg),
+				root: Some(root),
+			},
 			None => Mapping::default(),
 		};
 		for (number, line) in text.split('\n').enumerate() {
@@ -17,8 +23,20 @@ fn main() {
 				continue;
 			}
 			for s in scan_line(&path, line, &mapping) {
-				let fmt = |items: &[(String, include_resolver::Label)]| items.iter().map(|(p, l)| format!("{p}|{}", l.as_str())).collect::<Vec<_>>().join(",");
-				println!("{path}:{number}:{}:{}:E[{}]:P[{}]", s.start, s.end, fmt(&s.exact), fmt(&s.patterns));
+				let fmt = |items: &[(String, include_resolver::Label)]| {
+					items
+						.iter()
+						.map(|(p, l)| format!("{p}|{}", l.as_str()))
+						.collect::<Vec<_>>()
+						.join(",")
+				};
+				println!(
+					"{path}:{number}:{}:{}:E[{}]:P[{}]",
+					s.start,
+					s.end,
+					fmt(&s.exact),
+					fmt(&s.patterns)
+				);
 			}
 		}
 	}

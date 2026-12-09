@@ -10,8 +10,8 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use include_index::{Flow, Node};
 use include_client::PROTOCOL;
+use include_index::{Flow, Node};
 use include_resolver::{CONFIG_NAME, find_config};
 use serde_json::{Value, json};
 
@@ -25,7 +25,10 @@ pub struct Failure {
 }
 
 fn fail<T>(code: &'static str, message: impl Into<String>) -> Result<T, Failure> {
-	Err(Failure { code, message: message.into() })
+	Err(Failure {
+		code,
+		message: message.into(),
+	})
 }
 
 type Reply = Result<(Value, Option<Value>), Failure>;
@@ -38,15 +41,28 @@ pub struct Daemon {
 }
 
 fn now_secs() -> u64 {
-	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |d| d.as_secs())
 }
 
 impl Daemon {
 	pub fn new() -> Self {
 		let exe = std::env::current_exe().ok();
-		let mtime = exe.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-		let binary = json!({"path": exe.map(|p| p.to_string_lossy().into_owned()), "mtime_ns": mtime.to_string()});
-		Self { repos: Mutex::default(), last_request: AtomicU64::new(now_secs()), stop: AtomicBool::new(false), binary }
+		let mtime = exe
+			.as_ref()
+			.and_then(|p| std::fs::metadata(p).ok())
+			.and_then(|m| m.modified().ok())
+			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+			.map_or(0, |d| d.as_nanos());
+		let binary =
+			json!({"path": exe.map(|p| p.to_string_lossy().into_owned()), "mtime_ns": mtime.to_string()});
+		Self {
+			repos: Mutex::default(),
+			last_request: AtomicU64::new(now_secs()),
+			stop: AtomicBool::new(false),
+			binary,
+		}
 	}
 
 	pub fn idle_for(&self) -> Duration {
@@ -59,7 +75,11 @@ impl Daemon {
 
 	fn ensure(&self, root: &str) -> Arc<Repo> {
 		let mut repos = self.repos.lock().unwrap();
-		Arc::clone(repos.entry(root.to_owned()).or_insert_with(|| Repo::open(root)))
+		Arc::clone(
+			repos
+				.entry(root.to_owned())
+				.or_insert_with(|| Repo::open(root)),
+		)
 	}
 
 	/// The repository of the file `path` (the directory that holds the mapping file at or above it).
@@ -72,8 +92,14 @@ impl Daemon {
 		if let Some((root, _)) = find_config(&format!("{folder}/x")) {
 			return vec![root];
 		}
-		let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-		let mut names: Vec<String> = entries.flatten().filter(|e| e.path().join(CONFIG_NAME).is_file()).map(|e| e.path().to_string_lossy().into_owned()).collect();
+		let Ok(entries) = std::fs::read_dir(folder) else {
+			return Vec::new();
+		};
+		let mut names: Vec<String> = entries
+			.flatten()
+			.filter(|e| e.path().join(CONFIG_NAME).is_file())
+			.map(|e| e.path().to_string_lossy().into_owned())
+			.collect();
 		names.sort();
 		names.truncate(MAX_CHILD_ROOTS);
 		names
@@ -110,15 +136,24 @@ impl Daemon {
 					.iter()
 					.map(|r| json!({"root": r.root, "state": r.meta()["state"], "warm": r.is_warm(), "files": r.file_count(), "progress": r.progress()}))
 					.collect();
-				return Ok((json!({"pid": std::process::id(), "protocol": PROTOCOL, "binary": self.binary, "repos": repos}), None));
+				return Ok((
+					json!({"pid": std::process::id(), "protocol": PROTOCOL, "binary": self.binary, "repos": repos}),
+					None,
+				));
 			}
 			"shutdown" => {
 				self.stop.store(true, Ordering::SeqCst);
 				return Ok((json!({}), None));
 			}
 			"open" => {
-				let folder = text("folder").ok_or_else(|| Failure { code: "bad_request", message: "folder is required".into() })?;
-				let roots: Vec<String> = Self::roots_for(folder).iter().map(|r| self.ensure(r).root.clone()).collect();
+				let folder = text("folder").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "folder is required".into(),
+				})?;
+				let roots: Vec<String> = Self::roots_for(folder)
+					.iter()
+					.map(|r| self.ensure(r).root.clone())
+					.collect();
 				return Ok((json!({"roots": roots}), None));
 			}
 			_ => {}
@@ -132,19 +167,36 @@ impl Daemon {
 		let repo = self.repo_for(&path);
 		if method == "refine" {
 			// works before the index is ready, and without a mapping file
-			let diagnostics: Vec<Value> = p.get("diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
+			let diagnostics: Vec<Value> = p
+				.get("diagnostics")
+				.and_then(Value::as_array)
+				.cloned()
+				.unwrap_or_default();
 			let hint = p.get("hint").and_then(Value::as_bool).unwrap_or(true);
 			return Ok(match &repo {
 				Some(repo) => {
 					let index = repo.index.read().unwrap();
-					(json!({"diagnostics": refine::refine(Some(&index), repo.is_ready(), &path, &diagnostics, hint)}), Some(repo.meta()))
+					(
+						json!({"diagnostics": refine::refine(Some(&index), repo.is_ready(), &path, &diagnostics, hint)}),
+						Some(repo.meta()),
+					)
 				}
-				None => (json!({"diagnostics": refine::refine(None, false, &path, &diagnostics, hint)}), Some(json!({"root": null, "state": "no_mapping_file", "provisional": false}))),
+				None => (
+					json!({"diagnostics": refine::refine(None, false, &path, &diagnostics, hint)}),
+					Some(json!({"root": null, "state": "no_mapping_file", "provisional": false})),
+				),
 			});
 		}
-		let Some(repo) = repo else { return fail("no_mapping_file", format!("no {CONFIG_NAME} at or above {path}")) };
+		let Some(repo) = repo else {
+			return fail(
+				"no_mapping_file",
+				format!("no {CONFIG_NAME} at or above {path}"),
+			);
+		};
 		if method == "wait" {
-			let ready = repo.wait_ready(Duration::from_secs_f64(p.get("timeout").and_then(Value::as_f64).unwrap_or(60.0)));
+			let ready = repo.wait_ready(Duration::from_secs_f64(
+				p.get("timeout").and_then(Value::as_f64).unwrap_or(60.0),
+			));
 			return Ok((json!({"ready": ready}), Some(repo.meta())));
 		}
 		if method == "track" {
@@ -160,16 +212,31 @@ impl Daemon {
 		repo.ensure_scanned(&path); // while the index is being built: this file's own edges are there at once
 		let index = repo.index.read().unwrap();
 		let result = match method {
-			"includers" => json!({"includers": index.includers_of(&path).iter().map(|r| json!({"src": r.src, "line": r.inc.line, "col": r.inc.col, "end": r.inc.end, "label": r.label.as_str(), "scope": r.inc.scope})).collect::<Vec<_>>()}),
+			"includers" => {
+				json!({"includers": index.includers_of(&path).iter().map(|r| json!({"src": r.src, "line": r.inc.line, "col": r.inc.col, "end": r.inc.end, "label": r.label.as_str(), "scope": r.inc.scope})).collect::<Vec<_>>()})
+			}
 			"classify" | "variable_origin" => {
-				let line = number("line").ok_or_else(|| Failure { code: "bad_request", message: "line is required".into() })? as usize;
-				let name = text("name").ok_or_else(|| Failure { code: "bad_request", message: "name is required".into() })?;
-				let flow = if method == "classify" { index.classify(&path, line, name) } else { index.origin(&path, line, name) };
+				let line = number("line").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "line is required".into(),
+				})? as usize;
+				let name = text("name").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "name is required".into(),
+				})?;
+				let flow = if method == "classify" {
+					index.classify(&path, line, name)
+				} else {
+					index.origin(&path, line, name)
+				};
 				let (kind, info) = flow_json(&flow);
 				json!({"kind": kind, "info": info})
 			}
 			"resolve_include" => {
-				let line = number("line").ok_or_else(|| Failure { code: "bad_request", message: "line is required".into() })? as usize;
+				let line = number("line").ok_or_else(|| Failure {
+					code: "bad_request",
+					message: "line is required".into(),
+				})? as usize;
 				json!({"includes": index.resolve(&path, line).iter().map(|r| json!({"col": r.col, "scope": r.scope, "known": r.known, "vague": r.vague, "targets": r.targets.iter().map(|(f, l)| json!({"file": f, "label": l.as_str()})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 			}
 			"include_tree" => {

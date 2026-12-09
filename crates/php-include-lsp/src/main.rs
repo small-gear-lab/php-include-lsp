@@ -35,16 +35,25 @@ Without a subcommand the arguments are those of `lsp` (so that a `.lsp.json` tha
 
 /// A binary that sits next to this one.
 fn sibling(name: &str) -> PathBuf {
-	std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(name))).unwrap_or_else(|| PathBuf::from(name))
+	std::env::current_exe()
+		.ok()
+		.and_then(|exe| exe.parent().map(|d| d.join(name)))
+		.unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn exec(binary: &Path, args: &[String]) -> i32 {
 	if !binary.is_file() {
-		eprintln!("php-include-lsp: {} is missing; run `cargo build --release`", binary.display());
+		eprintln!(
+			"php-include-lsp: {} is missing; run `cargo build --release`",
+			binary.display()
+		);
 		return 1;
 	}
 	let error = Command::new(binary).args(args).exec();
-	eprintln!("php-include-lsp: cannot start {}: {error}", binary.display());
+	eprintln!(
+		"php-include-lsp: cannot start {}: {error}",
+		binary.display()
+	);
 	1
 }
 
@@ -53,14 +62,25 @@ fn exec(binary: &Path, args: &[String]) -> i32 {
 /// language server.
 fn lsp_mcp(args: Vec<String>) -> i32 {
 	let home = std::env::var("HOME").unwrap_or_default();
-	let find = |name: &str| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|p| p.exists()));
-	let intelephense = std::env::var_os("INTELEPHENSE_BIN").map(PathBuf::from).or_else(|| find("intelephense")).unwrap_or_else(|| PathBuf::from(&home).join(".npm-global/bin/intelephense"));
+	let find = |name: &str| {
+		std::env::var_os("PATH").and_then(|p| {
+			std::env::split_paths(&p)
+				.map(|d| d.join(name))
+				.find(|p| p.exists())
+		})
+	};
+	let intelephense = std::env::var_os("INTELEPHENSE_BIN")
+		.map(PathBuf::from)
+		.or_else(|| find("intelephense"))
+		.unwrap_or_else(|| PathBuf::from(&home).join(".npm-global/bin/intelephense"));
 	let mut command = Command::new(sibling("php-lsp-mcp"));
 	if intelephense.exists() {
 		command.env("INTELEPHENSE_BIN", &intelephense);
 		if let Some(dir) = intelephense.parent() {
 			let mut paths = vec![dir.to_path_buf()];
-			paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+			paths.extend(std::env::split_paths(
+				&std::env::var_os("PATH").unwrap_or_default(),
+			));
 			if let Ok(joined) = std::env::join_paths(paths) {
 				command.env("PATH", joined);
 			}
@@ -71,16 +91,31 @@ fn lsp_mcp(args: Vec<String>) -> i32 {
 		Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
 		None => (args.clone(), Vec::new()),
 	};
-	let has = |before: &[String], flag: &str| before.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+	let has = |before: &[String], flag: &str| {
+		before
+			.iter()
+			.any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+	};
 	let licence = PathBuf::from(&home).join(".config/intelephense/licence.txt");
 	if !has(&before, "--lsp-command") {
-		before.extend(["--lsp-command".to_owned(), std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()]);
+		before.extend([
+			"--lsp-command".to_owned(),
+			std::env::current_exe()
+				.map(|p| p.to_string_lossy().into_owned())
+				.unwrap_or_default(),
+		]);
 	}
 	if !has(&before, "--storage-path") {
-		before.extend(["--storage-path".to_owned(), format!("{home}/.cache/php-lsp-mcp")]);
+		before.extend([
+			"--storage-path".to_owned(),
+			format!("{home}/.cache/php-lsp-mcp"),
+		]);
 	}
 	if !has(&before, "--licence-key") && licence.exists() {
-		before.extend(["--licence-key".to_owned(), licence.to_string_lossy().into_owned()]);
+		before.extend([
+			"--licence-key".to_owned(),
+			licence.to_string_lossy().into_owned(),
+		]);
 	}
 	if after.is_empty() {
 		after = vec!["lsp".to_owned(), "--stdio".to_owned()];

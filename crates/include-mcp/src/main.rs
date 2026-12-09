@@ -19,17 +19,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let background = Arc::clone(&client);
 	tokio::spawn(async move {
 		if let Ok(folder) = std::env::current_dir() {
-			if let Err(e) = background.call("open", json!({"folder": folder}), Duration::from_secs(30)).await {
+			if let Err(e) = background
+				.call("open", json!({"folder": folder}), Duration::from_secs(30))
+				.await
+			{
 				eprintln!("php-include-mcp: {e}");
 			}
 		}
 		loop {
 			tokio::time::sleep(Duration::from_secs(300)).await;
-			let _ = background.call("ping", json!({}), Duration::from_secs(10)).await;
+			let _ = background
+				.call("ping", json!({}), Duration::from_secs(10))
+				.await;
 		}
 	});
 
-	let ready_wait = std::env::var("PHP_INCLUDE_LSP_READY_WAIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(20.0);
-	IncludeServer::new(client, Duration::from_secs_f64(ready_wait)).serve(stdio()).await?.waiting().await?;
+	let ready_wait = std::env::var("PHP_INCLUDE_LSP_READY_WAIT")
+		.ok()
+		.and_then(|v| v.parse::<f64>().ok())
+		.unwrap_or(20.0);
+	IncludeServer::new(client, Duration::from_secs_f64(ready_wait))
+		.serve(stdio())
+		.await?
+		.waiting()
+		.await?;
 	Ok(())
 }

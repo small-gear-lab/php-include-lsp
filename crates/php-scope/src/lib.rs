@@ -29,9 +29,20 @@ static QUERY: LazyLock<Query> = LazyLock::new(|| {
 	.expect("the query is valid")
 });
 
-const SUPER: [&str; 10] = ["this", "GLOBALS", "_GET", "_POST", "_SERVER", "_COOKIE", "_FILES", "_ENV", "_REQUEST", "_SESSION"];
-const ACCESS: [&str; 3] = ["subscript_expression", "member_access_expression", "nullsafe_member_access_expression"];
-const PARAMS: [&str; 3] = ["simple_parameter", "variadic_parameter", "property_promotion_parameter"];
+const SUPER: [&str; 10] = [
+	"this", "GLOBALS", "_GET", "_POST", "_SERVER", "_COOKIE", "_FILES", "_ENV", "_REQUEST",
+	"_SESSION",
+];
+const ACCESS: [&str; 3] = [
+	"subscript_expression",
+	"member_access_expression",
+	"nullsafe_member_access_expression",
+];
+const PARAMS: [&str; 3] = [
+	"simple_parameter",
+	"variadic_parameter",
+	"property_promotion_parameter",
+];
 
 thread_local! {
 	static PARSER: RefCell<Parser> = RefCell::new({
@@ -117,7 +128,10 @@ pub fn parse(data: &[u8]) -> Parsed {
 	let mut by_kind: HashMap<&str, Vec<Node>> = HashMap::new();
 	while let Some((m, index)) = captures.next() {
 		let capture = m.captures()[*index];
-		by_kind.entry(names[capture.index as usize]).or_default().push(capture.node);
+		by_kind
+			.entry(names[capture.index as usize])
+			.or_default()
+			.push(capture.node);
 	}
 	for node in by_kind.get("func").into_iter().flatten() {
 		if node.kind() == "method_declaration" && node.child_by_field_name("body").is_none() {
@@ -125,7 +139,15 @@ pub fn parse(data: &[u8]) -> Parsed {
 		}
 		events.push((node.start_byte(), 0, Kind::Func, *node));
 	}
-	for (name, kind) in [("assign", Kind::Assign), ("foreach", Kind::Foreach), ("global", Kind::Global), ("static", Kind::Static), ("catch", Kind::Catch), ("argvar", Kind::ArgVar), ("include", Kind::Include)] {
+	for (name, kind) in [
+		("assign", Kind::Assign),
+		("foreach", Kind::Foreach),
+		("global", Kind::Global),
+		("static", Kind::Static),
+		("catch", Kind::Catch),
+		("argvar", Kind::ArgVar),
+		("include", Kind::Include),
+	] {
 		for node in by_kind.get(name).into_iter().flatten() {
 			events.push((node.start_byte(), 1, kind, *node));
 		}
@@ -155,7 +177,9 @@ pub fn parse(data: &[u8]) -> Parsed {
 		match kind {
 			Kind::Func => {
 				next_id += 1;
-				result.scopes.push((next_id, node.start_position().row, node.end_position().row));
+				result
+					.scopes
+					.push((next_id, node.start_position().row, node.end_position().row));
 				if let Some(params) = node.child_by_field_name("parameters") {
 					let mut c = params.walk();
 					for p in params.named_children(&mut c) {
@@ -216,8 +240,13 @@ pub fn parse(data: &[u8]) -> Parsed {
 				}
 			}
 			Kind::ArgVar => {
-				let call = node.parent().and_then(|p| p.parent()).and_then(|p| p.parent());
-				let function = call.filter(|c| c.kind() == "function_call_expression").and_then(|c| c.child_by_field_name("function"));
+				let call = node
+					.parent()
+					.and_then(|p| p.parent())
+					.and_then(|p| p.parent());
+				let function = call
+					.filter(|c| c.kind() == "function_call_expression")
+					.and_then(|c| c.child_by_field_name("function"));
 				let skip = function.is_some_and(|f| {
 					let text = data[f.start_byte()..f.end_byte()].to_ascii_lowercase();
 					matches!(text.as_slice(), b"isset" | b"empty" | b"unset")
@@ -231,7 +260,9 @@ pub fn parse(data: &[u8]) -> Parsed {
 				let lines = lines.get_or_insert_with(|| data.split(|&b| b == b'\n').collect());
 				let (row, col) = (node.start_position().row, node.start_position().column);
 				let line = lines.get(row).copied().unwrap_or_default();
-				let col_chars = String::from_utf8_lossy(&line[..col.min(line.len())]).chars().count();
+				let col_chars = String::from_utf8_lossy(&line[..col.min(line.len())])
+					.chars()
+					.count();
 				result.includes.push((row, col_chars, scope));
 			}
 		}

@@ -21,7 +21,12 @@ use tokio::{
 };
 
 fn env_seconds(name: &str, default: f64) -> Duration {
-	Duration::from_secs_f64(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
+	Duration::from_secs_f64(
+		std::env::var(name)
+			.ok()
+			.and_then(|v| v.parse().ok())
+			.unwrap_or(default),
+	)
 }
 
 async fn serve(daemon: Arc<Daemon>, stream: UnixStream) {
@@ -29,7 +34,13 @@ async fn serve(daemon: Arc<Daemon>, stream: UnixStream) {
 	let mut lines = BufReader::new(reader).lines();
 	while let Ok(Some(line)) = lines.next_line().await {
 		let d = Arc::clone(&daemon);
-		let reply = tokio::task::spawn_blocking(move || d.respond(&line)).await.unwrap_or_else(|e| format!("{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"internal\",\"message\":\"{e}\"}}}}"));
+		let reply = tokio::task::spawn_blocking(move || d.respond(&line))
+			.await
+			.unwrap_or_else(|e| {
+				format!(
+					"{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"internal\",\"message\":\"{e}\"}}}}"
+				)
+			});
 		if writer.write_all(reply.as_bytes()).await.is_err() || writer.write_all(b"\n").await.is_err() {
 			break;
 		}
@@ -48,7 +59,11 @@ async fn main() {
 	let listener = UnixListener::bind(&socket).expect("the socket");
 	let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
 	let daemon = Arc::new(Daemon::new());
-	eprintln!("daemon: listening on {} (pid {})", socket.display(), std::process::id());
+	eprintln!(
+		"daemon: listening on {} (pid {})",
+		socket.display(),
+		std::process::id()
+	);
 
 	let accepting = Arc::clone(&daemon);
 	tokio::spawn(async move {
@@ -58,7 +73,10 @@ async fn main() {
 	});
 
 	// The watcher: re-read the files whose mtime changed; every tenth round also look for new files. Also the idle exit.
-	let (poll, idle) = (env_seconds("PHP_INCLUDE_LSP_POLL", 3.0), env_seconds("PHP_INCLUDE_LSP_IDLE", 900.0));
+	let (poll, idle) = (
+		env_seconds("PHP_INCLUDE_LSP_POLL", 3.0),
+		env_seconds("PHP_INCLUDE_LSP_IDLE", 900.0),
+	);
 	let mut round = 0u64;
 	loop {
 		tokio::time::sleep(poll).await;

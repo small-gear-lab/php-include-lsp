@@ -82,8 +82,15 @@ fn real_path(file: &str) -> String {
 		None => file.to_owned(),
 	};
 	let path = Path::new(&expanded);
-	let absolute: PathBuf = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
-	std::fs::canonicalize(&absolute).unwrap_or(absolute).to_string_lossy().into_owned()
+	let absolute: PathBuf = if path.is_absolute() {
+		path.to_path_buf()
+	} else {
+		std::env::current_dir().unwrap_or_default().join(path)
+	};
+	std::fs::canonicalize(&absolute)
+		.unwrap_or(absolute)
+		.to_string_lossy()
+		.into_owned()
 }
 
 fn rel(root: &str, path: &str) -> String {
@@ -106,18 +113,33 @@ fn provisional_note(reply: &Reply) -> String {
 
 impl IncludeServer {
 	pub fn new(client: Arc<Client>, ready_wait: Duration) -> Self {
-		Self { client, ready_wait, tool_router: Self::include_tool_router() }
+		Self {
+			client,
+			ready_wait,
+			tool_router: Self::include_tool_router(),
+		}
 	}
 
 	/// A request to the daemon, after waiting a little for the index of the file's repository.
 	async fn ask(&self, method: &str, params: Value) -> Result<Reply, ToolError> {
 		let wait = json!({"path": params["path"], "timeout": self.ready_wait.as_secs_f64()});
-		self.client.call("wait", wait, self.ready_wait + Duration::from_secs(10)).await?;
-		Ok(self.client.call(method, params, Duration::from_secs(120)).await?)
+		self
+			.client
+			.call("wait", wait, self.ready_wait + Duration::from_secs(10))
+			.await?;
+		Ok(
+			self
+				.client
+				.call(method, params, Duration::from_secs(120))
+				.await?,
+		)
 	}
 
 	/// Turn what a tool computed into the answer: the text, with the note when the index was still being built.
-	async fn answer(&self, work: impl Future<Output = Result<(String, Reply), ToolError>>) -> Result<CallToolResult, McpError> {
+	async fn answer(
+		&self,
+		work: impl Future<Output = Result<(String, Reply), ToolError>>,
+	) -> Result<CallToolResult, McpError> {
 		Ok(match work.await {
 			Ok((mut text, reply)) => {
 				if reply.provisional() {
@@ -152,31 +174,61 @@ impl IncludeServer {
 	#[rmcp::tool(
 		description = "Files that include the given file (reverse include index). Each includer has a label: exact (static include), candidate (a same-named file reached through a wrapper alternate) or fuzzy (an include with variables whose pattern matches)."
 	)]
-	async fn who_includes(&self, Parameters(args): Parameters<FileArgs>) -> Result<CallToolResult, McpError> {
-		self.answer(async {
-			let path = real_path(&args.file);
-			let reply = self.ask("includers", json!({"path": path})).await?;
-			let root = reply.root().unwrap_or("").to_owned();
-			let refs = reply.result["includers"].as_array().cloned().unwrap_or_default();
-			if refs.is_empty() {
-				return Ok((format!("No file includes {}.", rel(&root, &path)), reply));
-			}
-			let lines: Vec<String> = refs
-				.iter()
-				.map(|x| {
-					let inside = if x["scope"].as_u64().unwrap_or(0) == 0 { "" } else { "  (inside a function)" };
-					format!("{:<9} {}:{}{inside}", x["label"].as_str().unwrap_or(""), rel(&root, x["src"].as_str().unwrap_or("")), x["line"].as_u64().unwrap_or(0) + 1)
-				})
-				.collect();
-			let sure = refs.iter().filter(|x| x["label"].as_str() != Some("fuzzy")).count();
-			let text = format!("{} include statement(s) reach {} ({sure} exact/candidate, {} fuzzy):\n{}", refs.len(), rel(&root, &path), refs.len() - sure, lines.join("\n"));
-			Ok((text, reply))
-		})
-		.await
+	async fn who_includes(
+		&self,
+		Parameters(args): Parameters<FileArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self.ask("includers", json!({"path": path})).await?;
+				let root = reply.root().unwrap_or("").to_owned();
+				let refs = reply.result["includers"]
+					.as_array()
+					.cloned()
+					.unwrap_or_default();
+				if refs.is_empty() {
+					return Ok((format!("No file includes {}.", rel(&root, &path)), reply));
+				}
+				let lines: Vec<String> = refs
+					.iter()
+					.map(|x| {
+						let inside = if x["scope"].as_u64().unwrap_or(0) == 0 {
+							""
+						} else {
+							"  (inside a function)"
+						};
+						format!(
+							"{:<9} {}:{}{inside}",
+							x["label"].as_str().unwrap_or(""),
+							rel(&root, x["src"].as_str().unwrap_or("")),
+							x["line"].as_u64().unwrap_or(0) + 1
+						)
+					})
+					.collect();
+				let sure = refs
+					.iter()
+					.filter(|x| x["label"].as_str() != Some("fuzzy"))
+					.count();
+				let text = format!(
+					"{} include statement(s) reach {} ({sure} exact/candidate, {} fuzzy):\n{}",
+					refs.len(),
+					rel(&root, &path),
+					refs.len() - sure,
+					lines.join("\n")
+				);
+				Ok((text, reply))
+			})
+			.await
 	}
 
-	#[rmcp::tool(description = "The files that the include/require statement(s) on a line point to (constants resolved through the repository mapping file).")]
-	async fn resolve_include(&self, Parameters(args): Parameters<LineArgs>) -> Result<CallToolResult, McpError> {
+	#[rmcp::tool(
+		description = "The files that the include/require statement(s) on a line point to (constants resolved through the repository mapping file)."
+	)]
+	async fn resolve_include(
+		&self,
+		Parameters(args): Parameters<LineArgs>,
+	) -> Result<CallToolResult, McpError> {
 		self.answer(async {
 			let (path, line) = (real_path(&args.file), line_index(args.line)?);
 			let reply = self.ask("resolve_include", json!({"path": path, "line": line})).await?;
@@ -210,7 +262,10 @@ impl IncludeServer {
 	#[rmcp::tool(
 		description = "Where a variable comes from at a line, through the include flow (earlier definitions in the file, files included earlier, and the including files up to their include line), and how reliable the path is (exact edges are statically resolved; that is a statement about the include edges, not a guarantee that the variable is set at run time)."
 	)]
-	async fn variable_origin(&self, Parameters(args): Parameters<OriginArgs>) -> Result<CallToolResult, McpError> {
+	async fn variable_origin(
+		&self,
+		Parameters(args): Parameters<OriginArgs>,
+	) -> Result<CallToolResult, McpError> {
 		self.answer(async {
 			let (path, line) = (real_path(&args.file), line_index(args.line)?);
 			let name = args.name.trim_start_matches('$').to_owned();
@@ -235,28 +290,36 @@ impl IncludeServer {
 		.await
 	}
 
-	#[rmcp::tool(description = "What a file includes and what includes it, as trees of the given depth (default 2).")]
-	async fn include_tree(&self, Parameters(args): Parameters<TreeArgs>) -> Result<CallToolResult, McpError> {
-		self.answer(async {
-			let path = real_path(&args.file);
-			let depth = args.depth.filter(|d| *d != 0).unwrap_or(2).clamp(1, 5);
-			let reply = self.ask("include_tree", json!({"path": path, "depth": depth})).await?;
-			let root = reply.root().unwrap_or("").to_owned();
-			let tree = &reply.result["tree"];
-			let mut out = vec!["Includes:".to_owned()];
-			render(&root, &tree["includes"], 1, &mut out);
-			if out.len() == 1 {
-				out.push("  (nothing)".to_owned());
-			}
-			out.push("Included by:".to_owned());
-			let before = out.len();
-			render(&root, &tree["included_by"], 1, &mut out);
-			if out.len() == before {
-				out.push("  (nothing)".to_owned());
-			}
-			Ok((out.join("\n"), reply.clone()))
-		})
-		.await
+	#[rmcp::tool(
+		description = "What a file includes and what includes it, as trees of the given depth (default 2)."
+	)]
+	async fn include_tree(
+		&self,
+		Parameters(args): Parameters<TreeArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let depth = args.depth.filter(|d| *d != 0).unwrap_or(2).clamp(1, 5);
+				let reply = self
+					.ask("include_tree", json!({"path": path, "depth": depth}))
+					.await?;
+				let root = reply.root().unwrap_or("").to_owned();
+				let tree = &reply.result["tree"];
+				let mut out = vec!["Includes:".to_owned()];
+				render(&root, &tree["includes"], 1, &mut out);
+				if out.len() == 1 {
+					out.push("  (nothing)".to_owned());
+				}
+				out.push("Included by:".to_owned());
+				let before = out.len();
+				render(&root, &tree["included_by"], 1, &mut out);
+				if out.len() == before {
+					out.push("  (nothing)".to_owned());
+				}
+				Ok((out.join("\n"), reply.clone()))
+			})
+			.await
 	}
 }
 

@@ -50,7 +50,9 @@ pub fn path_to_uri(path: &Path) -> String {
 	let mut out = String::from("file://");
 	for byte in path.to_string_lossy().as_bytes() {
 		match byte {
-			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*byte as char),
+			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+				out.push(*byte as char)
+			}
 			other => out.push_str(&format!("%{other:02X}")),
 		}
 	}
@@ -77,14 +79,21 @@ pub fn uri_to_path(uri: &str) -> String {
 }
 
 /// Write one LSP message: the `Content-Length` header and the body.
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
-	writer.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+	writer: &mut W,
+	body: &[u8],
+) -> std::io::Result<()> {
+	writer
+		.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+		.await?;
 	writer.write_all(body).await?;
 	writer.flush().await
 }
 
 /// Read the body of one LSP message; `None` at the end of the stream (or when the header has no length).
-pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+pub async fn read_frame<R: AsyncBufRead + Unpin>(
+	reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
 	let mut length: Option<usize> = None;
 	loop {
 		let mut line = String::new();
@@ -99,7 +108,9 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Res
 			length = value.trim().parse().ok();
 		}
 	}
-	let Some(length) = length else { return Ok(None) };
+	let Some(length) = length else {
+		return Ok(None);
+	};
 	let mut body = vec![0u8; length];
 	reader.read_exact(&mut body).await?;
 	Ok(Some(body))
@@ -119,14 +130,21 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Valu
 	}
 }
 
-async fn read_loop(mut reader: BufReader<ChildStdout>, stdin: Arc<Mutex<ChildStdin>>, shared: Arc<Shared>) {
+async fn read_loop(
+	mut reader: BufReader<ChildStdout>,
+	stdin: Arc<Mutex<ChildStdin>>,
+	shared: Arc<Shared>,
+) {
 	loop {
 		let message = match read_message(&mut reader).await {
 			Ok(Some(message)) => message,
 			_ => break,
 		};
 		*shared.last_activity.lock().await = Instant::now();
-		let method = message.get("method").and_then(Value::as_str).map(str::to_owned);
+		let method = message
+			.get("method")
+			.and_then(Value::as_str)
+			.map(str::to_owned);
 		let id = message.get("id").cloned();
 		match (method, id) {
 			// サーバーからの要求（応答が要る）
@@ -137,25 +155,42 @@ async fn read_loop(mut reader: BufReader<ChildStdout>, stdin: Arc<Mutex<ChildStd
 				} else {
 					Value::Null
 				};
-				let _ = write_message(&stdin, &json!({"jsonrpc": "2.0", "id": id, "result": result})).await;
+				let _ = write_message(
+					&stdin,
+					&json!({"jsonrpc": "2.0", "id": id, "result": result}),
+				)
+				.await;
 			}
 			// サーバーからの通知
 			(Some(method), None) => match method.as_str() {
 				"textDocument/publishDiagnostics" => {
 					if let Some(uri) = message["params"]["uri"].as_str() {
-						shared.diagnostics.lock().await.insert(uri.to_owned(), message["params"]["diagnostics"].clone());
+						shared
+							.diagnostics
+							.lock()
+							.await
+							.insert(uri.to_owned(), message["params"]["diagnostics"].clone());
 						shared.diag_notify.notify_waiters();
 					}
 				}
 				"window/logMessage" => {
 					let text = message["params"]["message"].as_str().unwrap_or("");
 					if text.contains("Index") {
-						eprintln!("[lsp {}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 100000).unwrap_or(0), text.chars().take(160).collect::<String>());
+						eprintln!(
+							"[lsp {}] {}",
+							std::time::SystemTime::now()
+								.duration_since(std::time::UNIX_EPOCH)
+								.map(|d| d.as_secs() % 100000)
+								.unwrap_or(0),
+							text.chars().take(160).collect::<String>()
+						);
 					}
 					if text.contains("Indexer:") {
 						shared.index_started.store(true, Ordering::SeqCst);
 					}
-					if text.contains("Indexing ended") || (text.contains("files indexed") && !text.contains("cancelled")) {
+					if text.contains("Indexing ended")
+						|| (text.contains("files indexed") && !text.contains("cancelled"))
+					{
 						shared.index_done.store(true, Ordering::SeqCst);
 					}
 				}
@@ -183,7 +218,12 @@ async fn read_loop(mut reader: BufReader<ChildStdout>, stdin: Arc<Mutex<ChildStd
 }
 
 impl LspClient {
-	pub async fn start(root: PathBuf, command: &str, args: &[String], init_options: Value) -> Result<Self> {
+	pub async fn start(
+		root: PathBuf,
+		command: &str,
+		args: &[String],
+		init_options: Value,
+	) -> Result<Self> {
 		let mut child = Command::new(command)
 			.args(args)
 			.stdin(Stdio::piped())
@@ -204,9 +244,20 @@ impl LspClient {
 			ready: AtomicBool::new(false),
 			dead: AtomicBool::new(false),
 		});
-		tokio::spawn(read_loop(BufReader::new(stdout), stdin.clone(), shared.clone()));
+		tokio::spawn(read_loop(
+			BufReader::new(stdout),
+			stdin.clone(),
+			shared.clone(),
+		));
 
-		let client = Self { stdin, next_id: AtomicI64::new(1), shared, opened: Mutex::new(HashMap::new()), root, _child: child };
+		let client = Self {
+			stdin,
+			next_id: AtomicI64::new(1),
+			shared,
+			opened: Mutex::new(HashMap::new()),
+			root,
+			_child: child,
+		};
 		let root_uri = path_to_uri(&client.root);
 		client
 			.request(
@@ -247,7 +298,11 @@ impl LspClient {
 		let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 		let (sender, receiver) = oneshot::channel();
 		self.shared.pending.lock().await.insert(id, sender);
-		write_message(&self.stdin, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+		write_message(
+			&self.stdin,
+			&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+		)
+		.await?;
 		match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
 			Ok(Ok(Ok(value))) => Ok(value),
 			Ok(Ok(Err(message))) => bail!("{method} が失敗: {message}"),
@@ -260,7 +315,11 @@ impl LspClient {
 	}
 
 	pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-		write_message(&self.stdin, &json!({"jsonrpc": "2.0", "method": method, "params": params})).await
+		write_message(
+			&self.stdin,
+			&json!({"jsonrpc": "2.0", "method": method, "params": params}),
+		)
+		.await
 	}
 
 	/// ワークスペース全体の索引ができるまで待つ（上限あり）。
@@ -288,16 +347,23 @@ impl LspClient {
 
 	/// ファイルを開く（開いていなければ）。ファイルの URI を返す。
 	pub async fn ensure_open(&self, path: &Path) -> Result<String> {
-		let absolute = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+		let absolute = if path.is_absolute() {
+			path.to_path_buf()
+		} else {
+			self.root.join(path)
+		};
 		let uri = path_to_uri(&absolute);
 		let mut opened = self.opened.lock().await;
 		if !opened.contains_key(&uri) {
-			let text = tokio::fs::read_to_string(&absolute).await.with_context(|| format!("読めないファイル: {}", absolute.display()))?;
-			self.notify(
-				"textDocument/didOpen",
-				json!({"textDocument": {"uri": uri, "languageId": "php", "version": 1, "text": text}}),
-			)
-			.await?;
+			let text = tokio::fs::read_to_string(&absolute)
+				.await
+				.with_context(|| format!("読めないファイル: {}", absolute.display()))?;
+			self
+				.notify(
+					"textDocument/didOpen",
+					json!({"textDocument": {"uri": uri, "languageId": "php", "version": 1, "text": text}}),
+				)
+				.await?;
 			opened.insert(uri.clone(), 1);
 		}
 		Ok(uri)
@@ -314,6 +380,8 @@ impl LspClient {
 				notified.await;
 			}
 		};
-		tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or(Value::Array(vec![]))
+		tokio::time::timeout(Duration::from_secs(20), wait)
+			.await
+			.unwrap_or(Value::Array(vec![]))
 	}
 }

@@ -38,7 +38,13 @@ async fn main() -> Result<()> {
 	if let Some(key) = cli.licence_key {
 		options.insert("licenceKey".to_owned(), Value::String(key));
 	}
-	let client = lsp_client::LspClient::start(cli.workspace.canonicalize()?, &cli.lsp_command, &cli.lsp_args, Value::Object(options)).await?;
+	let client = lsp_client::LspClient::start(
+		cli.workspace.canonicalize()?,
+		&cli.lsp_command,
+		&cli.lsp_args,
+		Value::Object(options),
+	)
+	.await?;
 	let server = server::PhpLspServer::new(Arc::new(client));
 	server.serve(stdio()).await?.waiting().await?;
 	Ok(())

@@ -41,10 +41,16 @@ fn main() {
 	let mut index = Index::new(&root);
 	index.build();
 	eprintln!("build: {:?}", started.elapsed());
-	let threads = std::env::var("PROBE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+	let threads = std::env::var("PROBE_THREADS")
+		.ok()
+		.and_then(|v| v.parse().ok())
+		.unwrap_or(0);
 	let parse_started = Instant::now();
 	index.parse_all(threads);
-	eprintln!("parse_all ({threads} threads, 0 = one per CPU): {:?}", parse_started.elapsed());
+	eprintln!(
+		"parse_all ({threads} threads, 0 = one per CPU): {:?}",
+		parse_started.elapsed()
+	);
 	if std::env::var_os("PROBE_PARSE_ONLY").is_some() {
 		return;
 	}
@@ -54,14 +60,31 @@ fn main() {
 	for (n, path) in files.iter().enumerate() {
 		let t = Instant::now();
 		for r in index.includers_of(path) {
-			println!("A|{path}|{}|{}|{}|{}", r.src, r.inc.line, r.inc.col, label(r.label));
+			println!(
+				"A|{path}|{}|{}|{}|{}",
+				r.src,
+				r.inc.line,
+				r.inc.col,
+				label(r.label)
+			);
 		}
 		timing[0] += t.elapsed();
 		let t = Instant::now();
 		for inc in index.includes_of(path).iter() {
 			let (targets, vague) = index.targets_of(inc);
-			let targets: Vec<String> = targets.iter().map(|(p, l)| format!("{p}|{}", label(*l))).collect();
-			println!("R|{path}|{}|{}|{}|{}|{}|{}", inc.line, inc.col, inc.scope, u8::from(inc.known()), u8::from(vague), targets.join(","));
+			let targets: Vec<String> = targets
+				.iter()
+				.map(|(p, l)| format!("{p}|{}", label(*l)))
+				.collect();
+			println!(
+				"R|{path}|{}|{}|{}|{}|{}|{}",
+				inc.line,
+				inc.col,
+				inc.scope,
+				u8::from(inc.known()),
+				u8::from(vague),
+				targets.join(",")
+			);
 		}
 		timing[1] += t.elapsed();
 		let t = Instant::now();
@@ -70,8 +93,14 @@ fn main() {
 			let mut defs: Vec<_> = parsed.defs.iter().collect();
 			defs.sort();
 			for ((_, name), row) in defs {
-				println!("O|{path}|{row}|{name}|{}", flow(&index.origin(path, *row, name)));
-				println!("C|{path}|{row}|{name}|{}", flow(&index.classify(path, *row, name)));
+				println!(
+					"O|{path}|{row}|{name}|{}",
+					flow(&index.origin(path, *row, name))
+				);
+				println!(
+					"C|{path}|{row}|{name}|{}",
+					flow(&index.classify(path, *row, name))
+				);
 			}
 		}
 		timing[2] += t.elapsed();
@@ -83,5 +112,8 @@ fn main() {
 		}
 		timing[3] += t.elapsed();
 	}
-	eprintln!("includers: {:?}, includes/targets: {:?}, origin/classify: {:?}, tree: {:?}", timing[0], timing[1], timing[2], timing[3]);
+	eprintln!(
+		"includers: {:?}, includes/targets: {:?}, origin/classify: {:?}, tree: {:?}",
+		timing[0], timing[1], timing[2], timing[3]
+	);
 }

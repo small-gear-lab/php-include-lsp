@@ -22,7 +22,9 @@ use std::{
 	thread,
 };
 
-use include_resolver::{Label, Mapping, constants_for, find_config, glob_files, scan_line, wrappers_of};
+use include_resolver::{
+	Label, Mapping, constants_for, find_config, glob_files, scan_line, wrappers_of,
+};
 use indexmap::IndexMap;
 use php_scope::Parsed;
 use regex::Regex;
@@ -36,7 +38,8 @@ pub const MAX_MATCHES: usize = 30;
 /// A file with more includers than this (a shared part) has an "unknown" inheritance flow.
 pub const MAX_INCLUDERS: usize = 300;
 
-static QUICK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:include|require)(?:_once)?\b").unwrap());
+static QUICK: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r"\b(?:include|require)(?:_once)?\b").unwrap());
 
 fn strength(label: Label) -> u8 {
 	match label {
@@ -106,7 +109,12 @@ struct Glob {
 
 impl Glob {
 	fn new(pattern: &str) -> Self {
-		Self { parts: pattern.split('*').map(|part| part.as_bytes().to_vec()).collect() }
+		Self {
+			parts: pattern
+				.split('*')
+				.map(|part| part.as_bytes().to_vec())
+				.collect(),
+		}
 	}
 
 	fn is_match(&self, path: &[u8]) -> bool {
@@ -119,7 +127,9 @@ impl Glob {
 		}
 		let mut rest = &path[first.len()..path.len() - last.len()];
 		for piece in &self.parts[1..self.parts.len() - 1] {
-			let Some(at) = find(rest, piece) else { return false };
+			let Some(at) = find(rest, piece) else {
+				return false;
+			};
 			if rest[..at].contains(&b'/') {
 				return false;
 			}
@@ -145,7 +155,9 @@ fn mtime_ns(path: &str) -> Option<i128> {
 }
 
 fn read_lossy(path: &str) -> Option<String> {
-	fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+	fs::read(path)
+		.ok()
+		.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Default)]
@@ -216,19 +228,46 @@ type Found = Option<(String, usize, u8)>;
 
 impl Index {
 	pub fn new(root: &str) -> Self {
-		let cfg = find_config(&format!("{root}/x")).map(|(_, cfg)| cfg).unwrap_or(Value::Object(Default::default()));
+		let cfg = find_config(&format!("{root}/x"))
+			.map(|(_, cfg)| cfg)
+			.unwrap_or(Value::Object(Default::default()));
 		let wrappers = wrappers_of(&cfg);
-		Self { root: root.to_owned(), cfg, wrappers, out: IndexMap::new(), inc: HashMap::new(), fz: IndexMap::new(), mtimes: HashMap::new(), caches: Mutex::default(), parsing: Mutex::default() }
+		Self {
+			root: root.to_owned(),
+			cfg,
+			wrappers,
+			out: IndexMap::new(),
+			inc: HashMap::new(),
+			fz: IndexMap::new(),
+			mtimes: HashMap::new(),
+			caches: Mutex::default(),
+			parsing: Mutex::default(),
+		}
 	}
 
 	// ---- build and update ----
 
 	pub fn list_files(&self) -> Vec<String> {
 		let mut command = Command::new("git");
-		command.args(["-C", &self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"]).args(PATTERNS);
+		command
+			.args([
+				"-C",
+				&self.root,
+				"ls-files",
+				"-z",
+				"--cached",
+				"--others",
+				"--exclude-standard",
+				"--",
+			])
+			.args(PATTERNS);
 		if let Ok(output) = command.output() {
 			if output.status.success() {
-				return String::from_utf8_lossy(&output.stdout).split('\0').filter(|f| !f.is_empty()).map(|f| format!("{}/{f}", self.root)).collect();
+				return String::from_utf8_lossy(&output.stdout)
+					.split('\0')
+					.filter(|f| !f.is_empty())
+					.map(|f| format!("{}/{f}", self.root))
+					.collect();
 			}
 		}
 		let mut out = Vec::new();
@@ -237,12 +276,17 @@ impl Index {
 			if dir.contains("/.git") {
 				continue;
 			}
-			let Ok(entries) = fs::read_dir(&dir) else { continue };
+			let Ok(entries) = fs::read_dir(&dir) else {
+				continue;
+			};
 			for entry in entries.flatten() {
 				let path = entry.path().to_string_lossy().into_owned();
 				if entry.file_type().is_ok_and(|t| t.is_dir()) {
 					stack.push(path);
-				} else if [".php", ".tpl", ".inc", ".phtml"].iter().any(|ext| path.ends_with(ext)) {
+				} else if [".php", ".tpl", ".inc", ".phtml"]
+					.iter()
+					.any(|ext| path.ends_with(ext))
+				{
 					out.push(path);
 				}
 			}
@@ -259,7 +303,11 @@ impl Index {
 	/// Read the syntax tree of every file of the index on `threads` threads (0: one per CPU), so that the first lookups do not
 	/// pay for it. The parse of a file does not depend on the others; only the cache is shared.
 	pub fn parse_all(&self, threads: usize) {
-		let threads = if threads == 0 { thread::available_parallelism().map_or(1, usize::from) } else { threads };
+		let threads = if threads == 0 {
+			thread::available_parallelism().map_or(1, usize::from)
+		} else {
+			threads
+		};
 		let files = self.files_by_size();
 		let next = AtomicUsize::new(0);
 		thread::scope(|scope| {
@@ -302,7 +350,11 @@ impl Index {
 		if !QUICK.is_match(&text) {
 			return Some(Vec::new());
 		}
-		let mapping = Mapping { root: Some(self.root.clone()), constants: constants_for(&self.root, &self.cfg, path), wrappers: self.wrappers.clone() };
+		let mapping = Mapping {
+			root: Some(self.root.clone()),
+			constants: constants_for(&self.root, &self.cfg, path),
+			wrappers: self.wrappers.clone(),
+		};
 		let mut out = Vec::new();
 		let mut done: HashSet<usize> = HashSet::new();
 		for m in QUICK.find_iter(&text) {
@@ -314,7 +366,13 @@ impl Index {
 			let line = text[a..b.unwrap_or(text.len())].trim_end_matches('\r');
 			let ln = text[..a].matches('\n').count();
 			for s in scan_line(path, line, &mapping) {
-				out.push(Edge { line: ln, col: s.start, end: s.end, exact: s.exact, patterns: s.patterns });
+				out.push(Edge {
+					line: ln,
+					col: s.start,
+					end: s.end,
+					exact: s.exact,
+					patterns: s.patterns,
+				});
 			}
 		}
 		Some(out)
@@ -322,7 +380,10 @@ impl Index {
 
 	/// Read one file for the index (its mtime and its include edges) without touching the index: it can run on several threads.
 	pub fn scan_file(&self, path: &str) -> Scan {
-		Scan { mtime: mtime_ns(path), edges: self.scan(path) }
+		Scan {
+			mtime: mtime_ns(path),
+			edges: self.scan(path),
+		}
 	}
 
 	/// Re-read `path` and replace its entries in the index (remove them if the file is gone).
@@ -360,10 +421,19 @@ impl Index {
 		};
 		for edge in &outs {
 			for (target, _) in &edge.exact {
-				self.inc.entry(target.clone()).or_default().insert(path.to_owned());
+				self
+					.inc
+					.entry(target.clone())
+					.or_default()
+					.insert(path.to_owned());
 			}
 			for (pattern, label) in &edge.patterns {
-				self.fz.entry(path.to_owned()).or_default().push(Fuzzy { glob: Glob::new(pattern), label: *label, line: edge.line, col: edge.col });
+				self.fz.entry(path.to_owned()).or_default().push(Fuzzy {
+					glob: Glob::new(pattern),
+					label: *label,
+					line: edge.line,
+					col: edge.col,
+				});
 			}
 		}
 		self.out.insert(path.to_owned(), outs);
@@ -381,7 +451,11 @@ impl Index {
 
 	/// The files of the index, the biggest first (the order in which to parse them on several threads).
 	pub fn files_by_size(&self) -> Vec<String> {
-		let mut sized: Vec<(u64, &String)> = self.mtimes.keys().map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path)).collect();
+		let mut sized: Vec<(u64, &String)> = self
+			.mtimes
+			.keys()
+			.map(|path| (fs::metadata(path).map_or(0, |m| m.len()), path))
+			.collect();
 		sized.sort_by(|a, b| b.0.cmp(&a.0));
 		sized.into_iter().map(|(_, path)| path.clone()).collect()
 	}
@@ -389,7 +463,12 @@ impl Index {
 	/// Reflect added, removed and modified files across the whole repository.
 	pub fn sync(&mut self) {
 		let files: HashSet<String> = self.list_files().into_iter().collect();
-		let gone: Vec<String> = self.out.keys().filter(|p| !files.contains(*p)).cloned().collect();
+		let gone: Vec<String> = self
+			.out
+			.keys()
+			.filter(|p| !files.contains(*p))
+			.cloned()
+			.collect();
 		for path in gone {
 			self.update(&path);
 		}
@@ -403,46 +482,90 @@ impl Index {
 	// ---- lookups ----
 
 	pub fn get_parse(&self, path: &str) -> Arc<Parsed> {
-		let Some(mtime) = mtime_ns(path) else { return Arc::default() };
+		let Some(mtime) = mtime_ns(path) else {
+			return Arc::default();
+		};
 		if let Some(parsed) = self.cached_parse(path, mtime) {
 			return parsed;
 		}
 		// Parse a file once even when several threads ask for it at the same time (a lookup while `parse_all` runs).
-		let lock = Arc::clone(self.parsing.lock().unwrap().entry(path.to_owned()).or_default());
+		let lock = Arc::clone(
+			self
+				.parsing
+				.lock()
+				.unwrap()
+				.entry(path.to_owned())
+				.or_default(),
+		);
 		let _guard = lock.lock().unwrap();
 		if let Some(parsed) = self.cached_parse(path, mtime) {
 			return parsed;
 		}
-		let Some(text) = read_lossy(path) else { return Arc::default() };
+		let Some(text) = read_lossy(path) else {
+			return Arc::default();
+		};
 		let parsed = Arc::new(php_scope::parse(text.as_bytes()));
-		self.caches.lock().unwrap().parsed.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
+		self
+			.caches
+			.lock()
+			.unwrap()
+			.parsed
+			.insert(path.to_owned(), (mtime, Arc::clone(&parsed)));
 		parsed
 	}
 
 	fn cached_parse(&self, path: &str, mtime: i128) -> Option<Arc<Parsed>> {
 		let caches = self.caches.lock().unwrap();
-		caches.parsed.get(path).filter(|(mt, _)| *mt == mtime).map(|(_, parsed)| Arc::clone(parsed))
+		caches
+			.parsed
+			.get(path)
+			.filter(|(mt, _)| *mt == mtime)
+			.map(|(_, parsed)| Arc::clone(parsed))
 	}
 
 	/// The include statements of `path` (only those in PHP code; the word in comments or HTML is ignored).
 	pub fn includes_of(&self, path: &str) -> Arc<Vec<Inc>> {
-		let Some(outs) = self.out.get(path) else { return Arc::default() };
+		let Some(outs) = self.out.get(path) else {
+			return Arc::default();
+		};
 		if outs.is_empty() {
 			return Arc::default();
 		}
-		let Some(mtime) = mtime_ns(path) else { return Arc::default() };
+		let Some(mtime) = mtime_ns(path) else {
+			return Arc::default();
+		};
 		if let Some((mt, incs)) = self.caches.lock().unwrap().incs.get(path) {
 			if *mt == mtime {
 				return Arc::clone(incs);
 			}
 		}
-		let positions: HashMap<(usize, usize), u32> = self.get_parse(path).includes.iter().map(|&(l, c, s)| ((l, c), s)).collect();
-		let result: Arc<Vec<Inc>> = Arc::new(outs
+		let positions: HashMap<(usize, usize), u32> = self
+			.get_parse(path)
+			.includes
 			.iter()
-			.filter_map(|e| positions.get(&(e.line, e.col)).map(|&scope| Inc { line: e.line, col: e.col, end: e.end, scope, exact: e.exact.clone(), patterns: e.patterns.clone() }))
-			
-			.collect());
-		self.caches.lock().unwrap().incs.insert(path.to_owned(), (mtime, Arc::clone(&result)));
+			.map(|&(l, c, s)| ((l, c), s))
+			.collect();
+		let result: Arc<Vec<Inc>> = Arc::new(
+			outs
+				.iter()
+				.filter_map(|e| {
+					positions.get(&(e.line, e.col)).map(|&scope| Inc {
+						line: e.line,
+						col: e.col,
+						end: e.end,
+						scope,
+						exact: e.exact.clone(),
+						patterns: e.patterns.clone(),
+					})
+				})
+				.collect(),
+		);
+		self
+			.caches
+			.lock()
+			.unwrap()
+			.incs
+			.insert(path.to_owned(), (mtime, Arc::clone(&result)));
 		result
 	}
 
@@ -455,26 +578,51 @@ impl Index {
 				for inc in self.includes_of(src).iter() {
 					for (target, label) in &inc.exact {
 						if target == path {
-							refs.insert((src.clone(), inc.line, inc.col), Ref { src: src.clone(), inc: inc.clone(), label: *label });
+							refs.insert(
+								(src.clone(), inc.line, inc.col),
+								Ref {
+									src: src.clone(),
+									inc: inc.clone(),
+									label: *label,
+								},
+							);
 						}
 					}
 				}
 			}
 		}
 		for (src, items) in &self.fz {
-			let hits: Vec<(usize, usize, Label)> = items.iter().filter(|f| f.glob.is_match(path.as_bytes())).map(|f| (f.line, f.col, f.label)).collect();
+			let hits: Vec<(usize, usize, Label)> = items
+				.iter()
+				.filter(|f| f.glob.is_match(path.as_bytes()))
+				.map(|f| (f.line, f.col, f.label))
+				.collect();
 			if hits.is_empty() {
 				continue;
 			}
-			let by_pos: HashMap<(usize, usize), Inc> = self.includes_of(src).iter().map(|i| ((i.line, i.col), i.clone())).collect();
+			let by_pos: HashMap<(usize, usize), Inc> = self
+				.includes_of(src)
+				.iter()
+				.map(|i| ((i.line, i.col), i.clone()))
+				.collect();
 			for (line, col, label) in hits {
 				if let Some(inc) = by_pos.get(&(line, col)) {
-					refs.entry((src.clone(), line, col)).or_insert_with(|| Ref { src: src.clone(), inc: inc.clone(), label });
+					refs.entry((src.clone(), line, col)).or_insert_with(|| Ref {
+						src: src.clone(),
+						inc: inc.clone(),
+						label,
+					});
 				}
 			}
 		}
 		let mut list: Vec<Ref> = refs.into_values().collect();
-		list.sort_by(|a, b| (std::cmp::Reverse(strength(a.label)), &a.src, a.inc.line).cmp(&(std::cmp::Reverse(strength(b.label)), &b.src, b.inc.line)));
+		list.sort_by(|a, b| {
+			(std::cmp::Reverse(strength(a.label)), &a.src, a.inc.line).cmp(&(
+				std::cmp::Reverse(strength(b.label)),
+				&b.src,
+				b.inc.line,
+			))
+		});
 		list
 	}
 
@@ -489,7 +637,12 @@ impl Index {
 				Some(hits) => hits,
 				None => {
 					let hits = glob_files(pattern);
-					self.caches.lock().unwrap().globs.insert(pattern.clone(), hits.clone());
+					self
+						.caches
+						.lock()
+						.unwrap()
+						.globs
+						.insert(pattern.clone(), hits.clone());
 					hits
 				}
 			};
@@ -531,7 +684,15 @@ impl Index {
 
 	/// Whether `name` is already defined at `line` of scope `scope` of `path` -> (defining file, line, strength).
 	/// With `own` false, definitions in `path` itself are skipped (Intelephense already looked at them).
-	fn find_var(&self, path: &str, scope: u32, line: usize, name: &str, seen: &mut HashSet<Seen>, own: bool) -> Found {
+	fn find_var(
+		&self,
+		path: &str,
+		scope: u32,
+		line: usize,
+		name: &str,
+		seen: &mut HashSet<Seen>,
+		own: bool,
+	) -> Found {
 		if own {
 			if let Some(&l) = self.get_parse(path).defs.get(&(scope, name.to_owned())) {
 				if l <= line {
@@ -553,7 +714,9 @@ impl Index {
 				if !seen.insert(Seen::Use(r.src.clone(), r.inc.line)) {
 					continue;
 				}
-				if let Some((file, l, st)) = self.find_var(&r.src, r.inc.scope, r.inc.line, name, seen, true) {
+				if let Some((file, l, st)) =
+					self.find_var(&r.src, r.inc.scope, r.inc.line, name, seen, true)
+				{
 					return Some((file, l, st.min(strength(r.label))));
 				}
 			}
@@ -565,7 +728,10 @@ impl Index {
 		if !seen.insert(Seen::Target(path.to_owned())) {
 			return false;
 		}
-		self.includes_of(path).iter().any(|inc| inc.scope == 0 && self.include_uncertain(inc, seen))
+		self
+			.includes_of(path)
+			.iter()
+			.any(|inc| inc.scope == 0 && self.include_uncertain(inc, seen))
 	}
 
 	fn include_uncertain(&self, inc: &Inc, seen: &mut HashSet<Seen>) -> bool {
@@ -576,7 +742,10 @@ impl Index {
 		if vague || targets.is_empty() {
 			return true; // a vague pattern, or a pattern / path that matches no existing file
 		}
-		targets.iter().take(MAX_TARGETS).any(|(t, _)| self.target_uncertain(t, seen))
+		targets
+			.iter()
+			.take(MAX_TARGETS)
+			.any(|(t, _)| self.target_uncertain(t, seen))
 	}
 
 	/// Whether the flow up to `line` of scope `scope` of `path` contains an include whose target is unknown.
@@ -606,8 +775,13 @@ impl Index {
 	/// When Intelephense says "$name is undefined" at `line` (0-based) of `path`, what the include flow says.
 	pub fn classify(&self, path: &str, line: usize, name: &str) -> Flow {
 		let scope = php_scope::scope_at(&self.get_parse(path).scopes, line);
-		if let Some((file, l, st)) = self.find_var(path, scope, line, name, &mut HashSet::new(), false) {
-			return if st == 2 { Flow::Inherited(file, l) } else { Flow::Maybe(file, l) };
+		if let Some((file, l, st)) = self.find_var(path, scope, line, name, &mut HashSet::new(), false)
+		{
+			return if st == 2 {
+				Flow::Inherited(file, l)
+			} else {
+				Flow::Maybe(file, l)
+			};
 		}
 		if self.uncertain(path, scope, line, &mut HashSet::new()) {
 			return Flow::Drop;
@@ -623,12 +797,19 @@ impl Index {
 
 	/// The include statements on `line` (0-based) of `path` and what each points to.
 	pub fn resolve(&self, path: &str, line: usize) -> Vec<Resolved> {
-		self.includes_of(path)
+		self
+			.includes_of(path)
 			.iter()
 			.filter(|inc| inc.line == line)
 			.map(|inc| {
 				let (targets, vague) = self.targets_of(inc);
-				Resolved { col: inc.col, scope: inc.scope, known: inc.known(), vague, targets }
+				Resolved {
+					col: inc.col,
+					scope: inc.scope,
+					known: inc.known(),
+					vague,
+					targets,
+				}
 			})
 			.collect()
 	}
@@ -650,7 +831,11 @@ impl Index {
 		}
 		if scope == 0 {
 			let n = self.includers_of(path).len();
-			return if n > 0 { Flow::Missing(n) } else { Flow::Unknown };
+			return if n > 0 {
+				Flow::Missing(n)
+			} else {
+				Flow::Unknown
+			};
 		}
 		Flow::Undefined
 	}
@@ -664,8 +849,23 @@ impl Index {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	fn down(&self, path: &str, label: Option<Label>, line: Option<usize>, depth: usize, seen: &HashSet<String>, breadth: usize, left: &mut usize) -> Node {
-		let mut node = Node { file: path.to_owned(), label, line, children: Vec::new(), more: 0 };
+	fn down(
+		&self,
+		path: &str,
+		label: Option<Label>,
+		line: Option<usize>,
+		depth: usize,
+		seen: &HashSet<String>,
+		breadth: usize,
+		left: &mut usize,
+	) -> Node {
+		let mut node = Node {
+			file: path.to_owned(),
+			label,
+			line,
+			children: Vec::new(),
+			more: 0,
+		};
 		if depth == 0 || seen.contains(path) {
 			return node;
 		}
@@ -682,15 +882,38 @@ impl Index {
 				break;
 			}
 			*left -= 1;
-			node.children.push(self.down(target, Some(*lb), Some(*ln), depth - 1, &inner, breadth, left));
+			node.children.push(self.down(
+				target,
+				Some(*lb),
+				Some(*ln),
+				depth - 1,
+				&inner,
+				breadth,
+				left,
+			));
 		}
 		node.more = kids.len() - node.children.len();
 		node
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	fn up(&self, path: &str, label: Option<Label>, line: Option<usize>, depth: usize, seen: &HashSet<String>, breadth: usize, left: &mut usize) -> Node {
-		let mut node = Node { file: path.to_owned(), label, line, children: Vec::new(), more: 0 };
+	fn up(
+		&self,
+		path: &str,
+		label: Option<Label>,
+		line: Option<usize>,
+		depth: usize,
+		seen: &HashSet<String>,
+		breadth: usize,
+		left: &mut usize,
+	) -> Node {
+		let mut node = Node {
+			file: path.to_owned(),
+			label,
+			line,
+			children: Vec::new(),
+			more: 0,
+		};
 		if depth == 0 || seen.contains(path) {
 			return node;
 		}
@@ -702,7 +925,15 @@ impl Index {
 				break;
 			}
 			*left -= 1;
-			node.children.push(self.up(&r.src, Some(r.label), Some(r.inc.line), depth - 1, &inner, breadth, left));
+			node.children.push(self.up(
+				&r.src,
+				Some(r.label),
+				Some(r.inc.line),
+				depth - 1,
+				&inner,
+				breadth,
+				left,
+			));
 		}
 		node.more = refs.len() - node.children.len();
 		node
@@ -716,8 +947,21 @@ mod tests {
 
 	/// The regex that the matcher replaced: `*` is `[^/]*`, anchored at both ends, bytes.
 	fn reference(pattern: &str) -> regex::bytes::Regex {
-		let body = pattern.split('*').map(|part| part.bytes().map(|b| format!("\\x{b:02X}")).collect::<String>()).collect::<Vec<_>>().join("[^/]*");
-		RegexBuilder::new(&format!("^{body}$")).unicode(false).dot_matches_new_line(true).build().unwrap()
+		let body = pattern
+			.split('*')
+			.map(|part| {
+				part
+					.bytes()
+					.map(|b| format!("\\x{b:02X}"))
+					.collect::<String>()
+			})
+			.collect::<Vec<_>>()
+			.join("[^/]*");
+		RegexBuilder::new(&format!("^{body}$"))
+			.unicode(false)
+			.dot_matches_new_line(true)
+			.build()
+			.unwrap()
 	}
 
 	#[test]
@@ -737,8 +981,16 @@ mod tests {
 			("/x/*日本*.tpl", "/x/日本語日本.tpl", true),
 		];
 		for (pattern, path, want) in cases {
-			assert_eq!(Glob::new(pattern).is_match(path.as_bytes()), want, "{pattern} {path}");
-			assert_eq!(reference(pattern).is_match(path.as_bytes()), want, "reference {pattern} {path}");
+			assert_eq!(
+				Glob::new(pattern).is_match(path.as_bytes()),
+				want,
+				"{pattern} {path}"
+			);
+			assert_eq!(
+				reference(pattern).is_match(path.as_bytes()),
+				want,
+				"reference {pattern} {path}"
+			);
 		}
 	}
 
@@ -754,9 +1006,17 @@ mod tests {
 			state
 		};
 		for _ in 0..20000 {
-			let pattern: String = (0..(next() % 7)).map(|_| alphabet[(next() % 5) as usize] as char).collect();
-			let path: String = (0..(next() % 9)).map(|_| alphabet[(next() % 4) as usize] as char).collect();
-			assert_eq!(Glob::new(&pattern).is_match(path.as_bytes()), reference(&pattern).is_match(path.as_bytes()), "{pattern:?} {path:?}");
+			let pattern: String = (0..(next() % 7))
+				.map(|_| alphabet[(next() % 5) as usize] as char)
+				.collect();
+			let path: String = (0..(next() % 9))
+				.map(|_| alphabet[(next() % 4) as usize] as char)
+				.collect();
+			assert_eq!(
+				Glob::new(&pattern).is_match(path.as_bytes()),
+				reference(&pattern).is_match(path.as_bytes()),
+				"{pattern:?} {path:?}"
+			);
 		}
 	}
 }

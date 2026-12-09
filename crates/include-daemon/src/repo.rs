@@ -60,7 +60,10 @@ impl Repo {
 	/// What every reply says about the index it was computed from. While the edges are being read the answers are
 	/// `provisional`: files that are not read yet are missing from them.
 	pub fn meta(&self) -> Value {
-		let (done, total) = (self.done.load(Ordering::SeqCst), self.total.load(Ordering::SeqCst));
+		let (done, total) = (
+			self.done.load(Ordering::SeqCst),
+			self.total.load(Ordering::SeqCst),
+		);
 		json!({
 			"root": self.root,
 			"state": if self.is_ready() { "ready" } else { "indexing" },
@@ -104,7 +107,10 @@ impl Repo {
 		let files = self.index.read().unwrap().list_files();
 		self.total.store(files.len(), Ordering::SeqCst);
 		// A test knob: slow the build down so that a test can ask while it is in progress.
-		let delay = std::env::var("PHP_INCLUDE_LSP_BUILD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
+		let delay = std::env::var("PHP_INCLUDE_LSP_BUILD_DELAY_MS")
+			.ok()
+			.and_then(|v| v.parse::<u64>().ok())
+			.map(Duration::from_millis);
 
 		// Files are read on several threads (no lock needed), and put into the index in batches under a short write lock.
 		let next = AtomicUsize::new(0);
@@ -150,7 +156,12 @@ impl Repo {
 			flush(&mut batch);
 		});
 		self.ready.store(true, Ordering::SeqCst);
-		eprintln!("daemon: {}: {} files indexed in {:?}", self.root, self.file_count(), started.elapsed());
+		eprintln!(
+			"daemon: {}: {} files indexed in {:?}",
+			self.root,
+			self.file_count(),
+			started.elapsed()
+		);
 
 		// Then read the syntax trees, the biggest files first. A request for a file that is being read waits for it.
 		let order = self.index.read().unwrap().files_by_size();
@@ -169,6 +180,10 @@ impl Repo {
 			}
 		});
 		self.warm.store(true, Ordering::SeqCst);
-		eprintln!("daemon: {}: syntax trees read in {:?}", self.root, started.elapsed());
+		eprintln!(
+			"daemon: {}: syntax trees read in {:?}",
+			self.root,
+			started.elapsed()
+		);
 	}
 }
