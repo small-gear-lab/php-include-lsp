@@ -49,8 +49,11 @@ def main(argv):
         sys.stdout.write(__doc__)
         return 0
     if cmd == 'mcp':
-        import mcp_server
-        return mcp_server.main()
+        binary = os.path.join(HERE, '..', 'target', 'release', 'php-include-mcp')
+        if not os.access(binary, os.X_OK):
+            sys.stderr.write('php-include-lsp: %s is missing; run `cargo build --release`\n' % os.path.normpath(binary))
+            return 1
+        os.execv(binary, [binary])
     if cmd == 'daemon':
         import daemon_client
         if not os.access(daemon_client.BINARY, os.X_OK):

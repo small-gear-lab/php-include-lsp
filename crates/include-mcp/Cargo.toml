@@ -1,0 +1,20 @@
+[package]
+name = "include-mcp"
+description = "MCP server (stdio) that exposes the include index of the resident daemon as tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-include-mcp"
+path = "src/main.rs"
+
+[dependencies]
+include-client = { path = "../include-client" }
+include-resolver = { path = "../include-resolver" }
+rmcp = { version = "3.12.0", features = ["server", "transport-io"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

@@ -23,7 +23,6 @@ Everything else is passed through to Intelephense untouched.
 
 - `bin/php-include-lsp`: the single entry point, `php-include-lsp {lsp|mcp|daemon|init}` (without a subcommand: `lsp`)
 - `bin/lsp_proxy.py`: the LSP proxy (Python, stdio). Starts Intelephense, answers configuration requests, runs the second version
-- `bin/mcp_server.py`: the MCP server exposing the index as tools
 - `bin/php-include-lsp-init`: (`php-include-lsp init`) generates the mapping file of a repository from its `define()` calls
 - `bin/inject.py`: the mapping file and the include expression resolver
 - `bin/index.py`: the reverse include index and variable scope inheritance
@@ -35,6 +34,8 @@ Everything else is passed through to Intelephense untouched.
   - `include-resolver` (port of `inject.py`), `php-scope` (port of `scope_ts.py`), `include-index` (port of `index.py`: the reverse
     index, the variable flow, the include trees; the syntax trees are read on several threads, each file once, the biggest first)
   - `include-daemon` (`php-include-daemon`): the resident daemon, see below
+  - `include-client`: the client of the daemon (starts it on demand, replaces an outdated one); `include-mcp` (`php-include-mcp`): the MCP server
+    that exposes the index as tools, see "MCP server" (a port of the Python `mcp_server.py`, which is gone)
   - `lsp-client` and `lsp-mcp` (`php-lsp-mcp`): the MCP adapter for clients without LSP support (Codex), see below
 - `test/`: `scope_test.py` (no dependencies), `diag.py` (diagnostic counts per code), `smoke.py` (LSP smoke test)
 
@@ -160,13 +161,17 @@ LSP clients such as Claude Code cannot call custom requests, so the index is exp
 
 ## MCP server
 
-`php-include-lsp mcp` is a stdio MCP server (no SDK needed) that asks the resident daemon, so the index is shared with the LSP
-proxy. Run it from the repository (it starts indexing its working directory right away). Tools (lines are 1-based):
+`php-include-lsp mcp` runs `php-include-mcp` (Rust, `cargo build --release`), a stdio MCP server that asks the resident daemon, so the
+index is shared with the LSP proxy. Run it from the repository (it starts indexing its working directory right away). Tools (lines
+are 1-based):
 
 - `who_includes(file)`: the includers with their label (`exact` / `candidate` / `fuzzy`), file and line
 - `resolve_include(file, line)`: the files the include statement(s) on that line point to
 - `variable_origin(file, line, name)`: where a variable comes from through the include flow, and how reliable that path is (exact edges are statically resolved; not a guarantee at run time)
 - `include_tree(file, depth)`: includes and includers as trees
+
+A tool call waits up to 20 seconds (`PHP_INCLUDE_LSP_READY_WAIT`) for the index of the file's repository. If the index is still being
+built the answer is **provisional** and ends with a note that says how many files have been read.
 
 Register it, for example in a Claude Code plugin's `.mcp.json`, or with `claude mcp add`:
 
