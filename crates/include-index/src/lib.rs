@@ -159,6 +159,14 @@ fn read_lossy(path: &str) -> Option<String> {
 	fs::read(path)
 		.ok()
 		.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+static HALT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)__halt_compiler\s*\(").unwrap());
+
+/// The part of a file that PHP reads: it stops at `__halt_compiler()`, and what follows is data (a phar archive is a few
+/// megabytes of it, and reading it as code takes tens of seconds).
+fn before_halt(text: &str) -> &str {
+	HALT.find(text).map_or(text, |m| &text[..m.start()])
+}
+
 }
 
 #[derive(Default)]
@@ -514,7 +522,7 @@ impl Index {
 		let Some(text) = read_lossy(path) else {
 			return Arc::default();
 		};
-		let parsed = Arc::new(php_scope::parse(text.as_bytes()));
+		let parsed = Arc::new(php_scope::parse(before_halt(&text).as_bytes()));
 		self
 			.caches
 			.lock()
@@ -1033,3 +1041,12 @@ mod tests {
 		}
 	}
 }
+	#[test]
+	fn code_stops_at_halt_compiler() {
+		assert_eq!(
+			before_halt("<?php\n$a = 1;\n__HALT_COMPILER(); junk"),
+			"<?php\n$a = 1;\n"
+		);
+		assert_eq!(before_halt("<?php $a = 1;"), "<?php $a = 1;");
+	}
+
