@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Generate .intelephense-inject.json (the constants mapping) from the define() calls of a repository.
+
+usage: php-include-lsp-init --root-const NAME [--root-const NAME ...] [--config-pattern REGEX] [repository]
+
+  --root-const      a constant that holds the web root (for example ROOT_PATH). Repeatable. At least one is required
+  --config-pattern  regex matching the tracked config files that define the root constant
+                    (default: (^|/)src/[^/]*config[^/]*\\.php$ ; a config file is expected to live in <web root>/src/)
+  repository        defaults to the git root of the current directory
+
+- The main web root is the parent of the `src` directory of the shallowest config file that defines a root constant
+  (for example webroot/ for webroot/src/config.php).
+- Root constants map to the main web root. A define of the form define('X_PATH', ROOT_PATH . 'relative/path/') is mapped
+  to that relative path (chains such as A = B . 'x' are resolved over several passes).
+- Definitions that differ from the main one and live outside the main web root go to `scopes`, keyed by the directory
+  that holds their `src` (or by their own directory).
+- Only defines that contain at least one constant are kept, so literals such as keys and addresses never end up in the file.
+The existing file is overwritten. /.intelephense-inject.json is appended to .git/info/exclude (idempotent).
+"""
+import argparse, json, os, re, subprocess, sys
+
+NAME = '.intelephense-inject.json'
+CONST = r'[A-Z][A-Z0-9_]*'
+_PART = r"""(?:""" + CONST + r"""|'[^']*'|"[^"$\\]*")"""
+DEFINE = re.compile(r"""define\(\s*['"](""" + CONST + r""")['"]\s*,\s*(""" + _PART + r"""(?:\s*\.\s*""" + _PART + r""")*)\s*\)""")
+TOKEN = re.compile(r"""(""" + CONST + r""")|'([^']*)'|"([^"$\\]*)\"""")
+
+
+def git(root, *a):
+    return subprocess.run(['git', '-C', root, *a], capture_output=True, text=True, check=True).stdout
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Generate .intelephense-inject.json from define() calls.')
+    ap.add_argument('--root-const', action='append', required=True, metavar='NAME')
+    ap.add_argument('--config-pattern', default=r'(^|/)src/[^/]*config[^/]*\.php$')
+    ap.add_argument('repository', nargs='?', default=os.getcwd())
+    args = ap.parse_args()
+    root_consts = args.root_const
+    root = git(args.repository, 'rev-parse', '--show-toplevel').strip()
+    root_def = re.compile(r"""define\(\s*['"](?:""" + '|'.join(map(re.escape, root_consts)) + r""")['"]""")
+    files = [f for f in git(root, 'ls-files', '-z').split('\0') if re.search(args.config_pattern, f)]
+    roots = sorted({os.path.dirname(os.path.dirname(f)) for f in files
+                    if root_def.search(open(os.path.join(root, f), encoding='utf-8', errors='replace').read())},
+                   key=lambda d: (d.count('/'), d))
+    if not roots:
+        sys.exit('no config file defining %s was found (pattern: %s)' % (' / '.join(root_consts), args.config_pattern))
+    main_root = roots[0]
+    consts = {c: main_root + '/' for c in root_consts}
+    scopes = {}
+    # Collect the defines of the whole repository that only join constants and strings with `.` (definitions built from other
+    # constants are resolved over several passes). Definitions in the main web root's config files come first (when a name is
+    # defined several times, the later one wins); the rest follow. A definition that differs from an existing one goes to the
+    # scopes of the directory that holds it.
+    defs = []  # (name, expression, defining file, priority: 0 = main config)
+    for f in git(root, 'ls-files', '-z', '--', '*.php').split('\0'):
+        if not f or '/vendor/' in f:
+            continue
+        try:
+            text = open(os.path.join(root, f), encoding='utf-8', errors='replace').read()
+        except OSError:
+            continue
+        if 'define' not in text:
+            continue
+        in_main_src = f.startswith(main_root + '/src/') and '/' not in f[len(main_root) + 5:] and re.search(args.config_pattern, f)
+        for name, expr in DEFINE.findall(text):
+            defs.append((name, expr, f, 0 if in_main_src else 1))
+    defs.sort(key=lambda d: d[3])  # stable sort: main configs first, file order kept
+
+    def value(expr, table):
+        out = ''
+        if not any(c for c, _, _ in TOKEN.findall(expr)):
+            return None  # no constant (literals only): not a path (keys, addresses, ...)
+        for const, s1, s2 in TOKEN.findall(expr):
+            if const:
+                if const not in table:
+                    return None
+                out += table[const]
+            else:
+                out += s1 or s2
+        return None if out.startswith('/') else os.path.normpath(out).rstrip('/') + ('/' if out.endswith('/') else '')
+
+    pending = [d for d in defs if d[0] not in root_consts]
+    for _ in range(6):  # resolve chains (A = B . 'x', B = ROOT_PATH . 'y')
+        rest = []
+        for name, expr, f, prio in pending:
+            v = value(expr, consts)
+            if v is None:
+                rest.append((name, expr, f, prio)); continue
+            if prio == 0 or name not in consts:
+                consts[name] = v
+            elif consts[name] != v:
+                base = os.path.dirname(f)
+                sc = os.path.dirname(base) if os.path.basename(base) == 'src' else base
+                scopes.setdefault(sc, {})[name] = v
+        if len(rest) == len(pending):
+            break
+        pending = rest
+    out = os.path.join(root, NAME)
+    old = {}
+    if os.path.exists(out):
+        try:
+            old = json.load(open(out, encoding='utf-8'))
+        except Exception:
+            pass
+    cfg = {'constants': consts}
+    if scopes:
+        cfg['scopes'] = [{'path': p + '/', 'constants': c} for p, c in sorted(scopes.items())]
+    if old.get('wrappers'):
+        cfg['wrappers'] = old['wrappers']  # keep hand-written wrapper settings
+    with open(out, 'w', encoding='utf-8') as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write('\n')
+    ex = os.path.join(root, git(root, 'rev-parse', '--git-path', 'info/exclude').strip())
+    os.makedirs(os.path.dirname(ex), exist_ok=True)
+    cur = open(ex, encoding='utf-8').read() if os.path.exists(ex) else ''
+    if '/' + NAME not in cur.split('\n'):
+        with open(ex, 'a', encoding='utf-8') as fh:
+            fh.write(('' if cur.endswith('\n') or not cur else '\n') + '/' + NAME + '\n')
+    print(f'{out}: {len(consts)} constants, {len(scopes)} scopes (main web root: {main_root})')
+
+
+main()
