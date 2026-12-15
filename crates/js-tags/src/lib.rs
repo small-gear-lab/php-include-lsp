@@ -10,7 +10,7 @@ mod template;
 use std::{fs, ops::Range, path::Path};
 
 use serde_json::{Value, json};
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 pub use config::{Config, Rule};
 use resolve::{Src, classify, resolve};
@@ -199,14 +199,14 @@ fn records_of(
 			class_reason: "inline".to_owned(),
 			target_status: "inline",
 			rel: None,
-			script_type: hit.attr("type").map(str::to_owned),
+			script_type: hit.attr("type").map(|t| tpl.restore(t)),
 			is_async: hit.has_attr("async"),
 			defer: hit.has_attr("defer"),
 			inline: None,
 		};
 		if hit.kind == Kind::Link {
 			record.kind = "link";
-			record.rel = hit.attr("rel").map(str::to_owned);
+			record.rel = hit.attr("rel").map(|r| tpl.restore(r));
 		}
 		let url = if hit.kind == Kind::Link {
 			hit.attr("href")
@@ -270,8 +270,10 @@ fn pushed_exprs<'t>(assign: Node<'t>, src: &str) -> Vec<Node<'t>> {
 		.chars()
 		.filter(|c| !c.is_whitespace())
 		.collect();
-	let push = left_text.ends_with("['js'][]") || left_text.ends_with("[\"js\"][]");
-	let whole = left_text.ends_with("['js']") || left_text.ends_with("[\"js\"]");
+	// only the header array: `$response['js'] = ...` is not a tag
+	let left_text = left_text.replace('"', "'");
+	let push = left_text == "$_header['js'][]";
+	let whole = left_text == "$_header['js']";
 	let Some(right) = assign.child_by_field_name("right") else {
 		return Vec::new();
 	};
@@ -298,15 +300,14 @@ fn call_name<'a>(node: Node, src: &'a str) -> &'a str {
 		.map_or("", |n| &src[n.byte_range()])
 }
 
-fn scan_header_pushes(ctx: &Ctx, src: &str, out: &mut Vec<Record>) {
+fn parse_php(src: &str) -> Option<Tree> {
 	let mut parser = Parser::new();
 	let language: Language = tree_sitter_php::LANGUAGE_PHP.into();
-	if parser.set_language(&language).is_err() {
-		return;
-	}
-	let Some(tree) = parser.parse(src, None) else {
-		return;
-	};
+	parser.set_language(&language).ok()?;
+	parser.parse(src, None)
+}
+
+fn scan_header_pushes(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 	let mut stack = vec![tree.root_node()];
 	while let Some(node) = stack.pop() {
 		if node.kind() == "assignment_expression" {
@@ -398,10 +399,17 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 		vars: cfg.vars_for(rel),
 	};
 	let mut out = Vec::new();
-	let lower_has = |needle: &str| src.contains(needle);
-	if lower_has("<script") || lower_has("<link") || lower_has("<SCRIPT") {
+	let lower = src.to_ascii_lowercase();
+	let has_tags = lower.contains("<script") || lower.contains("<link");
+	let has_pushes = src.contains("'js'") || src.contains("\"js\"");
+	if !has_tags && !has_pushes {
+		return out;
+	}
+	// parsed once: the HTML of the file and the strings pushed onto `$_header['js']` both come from this tree
+	let tree = parse_php(&src);
+	if has_tags {
 		let starts = line_starts(&src);
-		let tpl = html_template(&src);
+		let tpl = html_template(&src, tree.as_ref());
 		records_of(
 			&ctx,
 			&tpl,
@@ -410,8 +418,8 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 			&mut out,
 		);
 	}
-	if src.contains("['js']") || src.contains("[\"js\"]") {
-		scan_header_pushes(&ctx, &src, &mut out);
+	if has_pushes && let Some(tree) = &tree {
+		scan_header_pushes(&ctx, &src, tree, &mut out);
 	}
 	if cfg.is_sample(rel) {
 		for record in &mut out {

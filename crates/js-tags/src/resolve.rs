@@ -70,6 +70,17 @@ fn dirname(path: &str) -> &str {
 	path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
+/// Lower case, without the port.
+fn normalize_host(host: &str) -> String {
+	let host = host.to_ascii_lowercase();
+	match host.rsplit_once(':') {
+		Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+			name.to_owned()
+		}
+		_ => host,
+	}
+}
+
 fn is_own_host(cfg: &Config, host: &str) -> bool {
 	cfg
 		.own_hosts
@@ -88,12 +99,65 @@ fn keys_of(text: &str) -> Vec<String> {
 
 enum Part {
 	Lit(String),
-	Choices(Vec<String>),
+	/// a variable with several candidate values: (its canonical name, the values).
+	/// The same variable written twice takes the same value in both places.
+	Choices(String, Vec<String>),
 	Unknown,
 }
 
 /// The most combinations of candidate values that are tried; above it the variables count as unknown.
 const MAX_COMBINATIONS: usize = 32;
+
+/// The fixed parts of the text as it is written in the source (every placeholder is a gap), without the scheme and the query.
+/// The values of the variables are not put in: these are the strings that exist in the file, for `git log -S`.
+fn source_keys(value: &str) -> Vec<String> {
+	let mut star = String::new();
+	let mut chars = value.chars();
+	while let Some(c) = chars.next() {
+		if c == OPEN {
+			chars.by_ref().find(|&d| d == CLOSE);
+			star.push('*');
+		} else {
+			star.push(c);
+		}
+	}
+	let end = star.find(['?', '#']).unwrap_or(star.len());
+	let cut = &star[..end];
+	let rest = ["https://", "http://", "//"]
+		.iter()
+		.find_map(|scheme| cut.strip_prefix(scheme))
+		.unwrap_or(cut);
+	// `js/a.js` also finds the places where it was written `/js/a.js`
+	keys_of(rest.strip_prefix('/').unwrap_or(rest))
+}
+
+/// One text for each way to pick a value of every variable (mixed-radix counting over `choices`).
+fn expand(parts: &[Part], choices: &[(String, Vec<String>)], combinations: usize) -> Vec<String> {
+	(0..combinations)
+		.map(|mut n| {
+			let picked: Vec<usize> = choices
+				.iter()
+				.map(|(_, values)| {
+					let i = n % values.len();
+					n /= values.len();
+					i
+				})
+				.collect();
+			let mut text = String::new();
+			for part in parts {
+				match part {
+					Part::Lit(l) => text.push_str(l),
+					Part::Unknown => text.push('*'),
+					Part::Choices(name, values) => {
+						let at = choices.iter().position(|(n, _)| n == name).unwrap_or(0);
+						text.push_str(&values[picked[at]]);
+					}
+				}
+			}
+			text
+		})
+		.collect()
+}
 
 /// Resolve the value of a `src` / `href` attribute (a text with placeholders).
 #[must_use]
@@ -114,37 +178,48 @@ pub fn resolve(
 			continue;
 		}
 		let index: String = chars.by_ref().take_while(|&d| d != CLOSE).collect();
-		let known = index
+		let name = index
 			.parse::<usize>()
 			.ok()
 			.and_then(|i| tpl.vars.get(i))
-			.and_then(|expr| vars.get(&canon(expr)));
-		match known {
-			Some(values) if values.len() == 1 => lit.push_str(&values[0]),
-			Some(values) => {
+			.map(|expr| canon(expr));
+		let known = name.as_ref().and_then(|n| vars.get(n));
+		match (name, known) {
+			(_, Some(values)) if values.len() == 1 => lit.push_str(&values[0]),
+			(Some(name), Some(values)) => {
 				parts.push(Part::Lit(std::mem::take(&mut lit)));
-				parts.push(Part::Choices(values.clone()));
+				parts.push(Part::Choices(name, values.clone()));
 			}
-			None => {
+			_ => {
 				parts.push(Part::Lit(std::mem::take(&mut lit)));
 				parts.push(Part::Unknown);
 			}
 		}
 	}
 	parts.push(Part::Lit(lit));
-	let combinations: usize = parts
+	// the variables with candidates, each once, in the order they first appear
+	let mut choices: Vec<(String, Vec<String>)> = Vec::new();
+	for part in &parts {
+		if let Part::Choices(name, values) = part
+			&& !choices.iter().any(|(n, _)| n == name)
+		{
+			choices.push((name.clone(), values.clone()));
+		}
+	}
+	let combinations = choices
 		.iter()
-		.map(|p| if let Part::Choices(v) = p { v.len() } else { 1 })
-		.product();
+		.map(|(_, values)| values.len())
+		.fold(1_usize, usize::saturating_mul);
 	if combinations > MAX_COMBINATIONS {
 		for part in &mut parts {
-			if matches!(part, Part::Choices(_)) {
+			if matches!(part, Part::Choices(..)) {
 				*part = Part::Unknown;
 			}
 		}
+		choices.clear();
 	}
 	let unknown = parts.iter().any(|p| matches!(p, Part::Unknown));
-	let multi = parts.iter().any(|p| matches!(p, Part::Choices(_)));
+	let multi = !choices.is_empty();
 	// the text with every variable that is not a single value written as `*`
 	let star: String = parts
 		.iter()
@@ -153,20 +228,13 @@ pub fn resolve(
 			_ => "*",
 		})
 		.collect();
+	let keys = source_keys(value);
 	if !multi {
-		return resolve_url(&star, unknown, raw, cfg, file_rel);
+		let mut single = resolve_url(&star, unknown, raw, cfg, file_rel);
+		single.search_keys = keys;
+		return single;
 	}
-	let mut combos = vec![String::new()];
-	for part in &parts {
-		combos = match part {
-			Part::Lit(l) => combos.into_iter().map(|c| c + l).collect(),
-			Part::Unknown => combos.into_iter().map(|c| c + "*").collect(),
-			Part::Choices(values) => combos
-				.iter()
-				.flat_map(|c| values.iter().map(move |v| format!("{c}{v}")))
-				.collect(),
-		};
-	}
+	let combos = expand(&parts, &choices, combinations);
 	// the record itself describes the form with `*` (its fixed parts are what `search_keys` need);
 	// the candidates are what each combination resolves to
 	let mut base = resolve_url(&star, true, raw.clone(), cfg, file_rel);
@@ -190,6 +258,7 @@ pub fn resolve(
 	} else {
 		"unresolved"
 	};
+	base.search_keys = keys;
 	base.local_path = each.iter().find_map(|s| s.local_path.clone());
 	base.confidence = if unknown { "fuzzy" } else { "candidate" };
 	base
@@ -198,7 +267,8 @@ pub fn resolve(
 /// A URL of this site: look for its file (`path` starts with `/`; `absolute` is the full URL if there was a host).
 fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Config) {
 	src.own = true;
-	let web = path.trim_start_matches('/').to_owned();
+	// `/../a.js` cannot leave the web root
+	let web = normalize(&path);
 	let repo_rel = normalize(&format!("{}{web}", cfg.web_root));
 	if !web.contains('*') {
 		if is_file(cfg, &repo_rel) {
@@ -230,10 +300,24 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 fn resolve_relative(src: &mut Src, rel: String, fuzzy: bool, cfg: &Config, file_rel: &str) -> bool {
 	let from_web = normalize(&format!("{}{rel}", cfg.web_root));
 	let from_file = normalize(&format!("{}/{rel}", dirname(file_rel)));
-	let mut found: Vec<String> = Vec::new();
+	// (file, remark): a missing `x.js` may be served from `x.php`, as for a URL with a leading `/`
+	let mut found: Vec<(String, Option<String>)> = Vec::new();
 	for path in [from_web, from_file] {
-		if !rel.contains('*') && is_file(cfg, &path) && !found.contains(&path) {
-			found.push(path);
+		if rel.contains('*') {
+			break;
+		}
+		let entry = if is_file(cfg, &path) {
+			Some((path, None))
+		} else {
+			dynamic_target(cfg, &path).map(|php| {
+				let note = format!("{path} does not exist; probably served by {php}");
+				(php, Some(note))
+			})
+		};
+		if let Some(entry) = entry
+			&& !found.iter().any(|(p, _)| *p == entry.0)
+		{
+			found.push(entry);
 		}
 	}
 	src.search_keys = keys_of(&rel);
@@ -241,10 +325,11 @@ fn resolve_relative(src: &mut Src, rel: String, fuzzy: bool, cfg: &Config, file_
 		src.target = "missing";
 	}
 	src.own = true;
-	let fuzzy = if let [only] = found.as_slice() {
+	let fuzzy = if let [(only, note)] = found.as_slice() {
 		src.target = "exists";
 		src.local_path = Some(only.clone());
 		src.resolved = Some(only.clone());
+		src.note.clone_from(note);
 		src.confidence = "candidate";
 		fuzzy
 	} else {
@@ -282,6 +367,8 @@ fn resolve_url(
 	if let Some(abs) = absolute {
 		let after = abs.split_once("://").map_or("", |(_, r)| r);
 		let (host, path) = after.split_once('/').map_or((after, ""), |(h, p)| (h, p));
+		let host = normalize_host(host);
+		let host = host.as_str();
 		let own_path = format!("/{path}");
 		let known_host = !host.contains('*');
 		if known_host {
@@ -315,15 +402,22 @@ fn resolve_url(
 /// The class of a tag by the rules of the mapping file: (class, name of the rule or the reason).
 #[must_use]
 pub fn classify(src: &Src, cfg: &Config) -> (String, String) {
+	// a URL of this site written without a host has the host of the site
+	let host = src.host.clone().or_else(|| {
+		src
+			.own
+			.then(|| cfg.own_hosts.first().map(|h| normalize_host(h)))
+			.flatten()
+	});
 	for rule in &cfg.rules {
 		if rule.host.is_none() && rule.path.is_none() {
 			continue;
 		}
 		let host_ok = rule.host.as_ref().is_none_or(|h| {
-			src
-				.host
+			let h = normalize_host(h);
+			host
 				.as_ref()
-				.is_some_and(|sh| sh == h || sh.ends_with(&format!(".{h}")))
+				.is_some_and(|sh| *sh == h || sh.ends_with(&format!(".{h}")))
 		});
 		let path_ok = rule.path.as_ref().is_none_or(|p| {
 			src
@@ -413,6 +507,75 @@ mod tests {
 		);
 		assert_eq!(s.search_keys, ["vendor/", "/a.js"]);
 		assert_eq!(s.target, "missing");
+	}
+
+	#[test]
+	fn search_keys_are_the_text_of_the_source_not_the_value_of_the_variable() {
+		// `$_root['url']` is `/admin/`, but `admin/js/a.js` is not in the source
+		let s = run(
+			"\u{1}0\u{2}js/a.js",
+			&["$_root[url]"],
+			&[("$_root['url']", "/admin/")],
+		);
+		assert_eq!(s.search_keys, ["js/a.js"]);
+		assert_eq!(s.web_path.as_deref(), Some("admin/js/a.js"));
+	}
+
+	#[test]
+	fn host_is_compared_without_case_and_port() {
+		let s = run("https://WWW.Example.JP:443/js/a.js", &[], &[]);
+		assert!(s.own);
+		assert_eq!(s.host.as_deref(), Some("www.example.jp"));
+	}
+
+	#[test]
+	fn dot_segments_cannot_leave_the_web_root() {
+		let s = run("/../a.js", &[], &[]);
+		assert_eq!(s.web_path.as_deref(), Some("a.js"));
+	}
+
+	#[test]
+	fn the_same_variable_takes_the_same_value_everywhere() {
+		let mut tpl = Template::default();
+		tpl.vars = vec!["$v".to_owned(), "$v".to_owned()];
+		let mut vars = HashMap::new();
+		vars.insert(canon("$v"), vec!["1".to_owned(), "2".to_owned()]);
+		let s = resolve(
+			"/js/\u{1}0\u{2}/\u{1}1\u{2}.js",
+			&tpl,
+			&cfg(),
+			&vars,
+			"web/page.tpl",
+		);
+		let resolved: Vec<_> = s
+			.candidates
+			.iter()
+			.filter_map(|c| c.resolved.as_deref())
+			.collect();
+		assert_eq!(
+			resolved,
+			[
+				"https://www.example.jp/js/1/1.js",
+				"https://www.example.jp/js/2/2.js"
+			]
+		);
+	}
+
+	#[test]
+	fn different_variables_are_combined() {
+		let mut tpl = Template::default();
+		tpl.vars = vec!["$a".to_owned(), "$b".to_owned()];
+		let mut vars = HashMap::new();
+		vars.insert(canon("$a"), vec!["x".to_owned(), "y".to_owned()]);
+		vars.insert(canon("$b"), vec!["1".to_owned(), "2".to_owned()]);
+		let s = resolve(
+			"/\u{1}0\u{2}/\u{1}1\u{2}.js",
+			&tpl,
+			&cfg(),
+			&vars,
+			"web/p.tpl",
+		);
+		assert_eq!(s.candidates.len(), 4);
 	}
 
 	#[test]

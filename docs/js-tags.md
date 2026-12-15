@@ -74,7 +74,7 @@ External URLs are not a route: they are `src.host` plus `class`.
 | `resolved` | URL with constants and known variables substituted; `null` when it cannot be resolved |
 | `local_path` | repository-relative path when the target is a file in the repository; otherwise `null` |
 | `host` | host of `resolved`, or `null` |
-| `search_keys` | fixed substrings that can be given to `git log -S` / `rg`; variable parts are left out (`["/highcharts.js"]`, not `"/highcharts/{$v}/highcharts.js"`). Empty when nothing fixed is left |
+| `search_keys` | fixed substrings, **as written in the source**, that can be given to `git log -S` / `rg`. Every variable is a gap and none is substituted, so `<?= $_root['url'] ?>js/a.js` gives `js/a.js` even when `$_root['url']` is `/admin/`. The scheme, the query and one leading `/` are dropped (`["code.highcharts.com/", "/highcharts.js"]`). Empty when nothing fixed is left |
 | `confidence` | `exact` (static), `candidate` (same file name, other path), `fuzzy` (variable parts, pattern match) |
 
 `confidence: fuzzy` together with empty `search_keys` means: check by hand.
@@ -158,6 +158,17 @@ the record is `candidate`, and `route_note` says so.
 
 Done: `header_js_array`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
 `document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above.
+
+Notes:
+- The PHP and HTML parts of a file are told apart by the syntax tree (tree-sitter-php), so a `?>` inside a PHP string or comment (`/* ... ?> ... */`) does not end the block. A file whose tree has errors falls back to a plain scan for `<?php` and `?>`.
+- When one variable appears several times in a URL it takes the same candidate value in each place.
+- A tag inside an HTML comment (`<!-- ... -->`) is not loaded and gets no record. IE conditional comments (`<!--[if ...]>`) are kept.
+- Hosts are compared without case and port; `/../x.js` cannot leave the web root.
+- A URL of this site written without a host takes the first of `jsOwnHosts` when the `jsClasses` rules are matched.
+
+Known gaps found by review (not fixed yet):
+- `document.write()` is searched in a fixed 80-byte window, not in the arguments of each call;
+- the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
 
 Not yet:
 - `reach` and `emitted_by` are always `null` (they need the include index).

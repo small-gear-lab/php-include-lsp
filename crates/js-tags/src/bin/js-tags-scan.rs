@@ -32,6 +32,13 @@ fn main() {
 			.args(["-C", &root_str, "ls-files", "-z", "--", "*.php", "*.tpl"])
 			.output()
 			.expect("git runs");
+		if !listed.status.success() {
+			eprintln!(
+				"git ls-files failed in {root_str}: {}",
+				String::from_utf8_lossy(&listed.stderr).trim()
+			);
+			std::process::exit(1);
+		}
 		files = String::from_utf8_lossy(&listed.stdout)
 			.split('\0')
 			.filter(|f| !f.is_empty())
@@ -41,8 +48,14 @@ fn main() {
 	let stdout = std::io::stdout();
 	let mut out = stdout.lock();
 	for file in files {
-		let rel = Path::new(&file)
-			.strip_prefix(&root)
+		// the files are relative to --root, but the records are relative to the root of the mapping file
+		let abs = if Path::new(&file).is_absolute() {
+			PathBuf::from(&file)
+		} else {
+			root.join(&file)
+		};
+		let rel = abs
+			.strip_prefix(&cfg.root)
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
 		let mut last_line = 0;
 		let mut ordinal = 0;

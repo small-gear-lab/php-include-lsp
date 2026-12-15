@@ -153,6 +153,13 @@ pub fn scan_tags(text: &str) -> Vec<Hit> {
 	let mut pos = 0;
 	while let Some(p) = text[pos..].find('<') {
 		let at = pos + p;
+		if text[at..].starts_with("<!--") && !text[at..].starts_with("<!--[if") {
+			// a commented-out tag is not loaded
+			pos = text[at + 4..]
+				.find("-->")
+				.map_or(text.len(), |i| at + 4 + i + 3);
+			continue;
+		}
 		if let Some(hit) = parse_tag(text, at) {
 			pos = hit.end.max(at + 1);
 			hits.push(hit);
@@ -223,6 +230,14 @@ mod tests {
 		let body = hits[0].body.clone().unwrap();
 		assert_eq!(&text[body], "var a = '<script src=\"x.js\">';");
 		assert_eq!(hits[1].kind, Kind::Link);
+	}
+
+	#[test]
+	fn commented_out_tags_are_skipped_but_conditional_comments_are_not() {
+		let text = "<!-- <script src=\"/old.js\"></script> --><!--[if IE]><script src=\"/ie.js\"></script><![endif]-->";
+		let hits = scan_tags(text);
+		assert_eq!(hits.len(), 1);
+		assert_eq!(hits[0].attr("src"), Some("/ie.js"));
 	}
 
 	#[test]
