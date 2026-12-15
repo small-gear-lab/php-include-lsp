@@ -10,6 +10,7 @@ mod reach;
 mod resolve;
 mod rewrite;
 mod store;
+mod suggest;
 mod tag;
 mod template;
 
@@ -28,6 +29,7 @@ pub use resolve::Reason;
 use resolve::{Src, classify, resolve};
 pub use rewrite::Rewrites;
 pub use store::{FileScan, Store};
+pub use suggest::{find_htaccess, suggest};
 use tag::{Hit, Kind, scan_code_attributes, scan_document_write, scan_tags};
 pub use template::Island;
 use template::{Template, eval_expr, html_template};

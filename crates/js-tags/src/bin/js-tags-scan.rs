@@ -1,5 +1,6 @@
-//! `js-tags-scan [--root DIR] [--no-reach] [FILE ...]`: one JSON object per tag site (see docs/js-tags.md).
+//! `js-tags-scan [--root DIR] [--no-reach] [--suggest] [FILE ...]`: one JSON object per tag site (see docs/js-tags.md).
 //! `reach` needs the include index of the repository, which takes a few seconds to build: `--no-reach` leaves it out.
+//! `--suggest` prints, instead of the tags, one JSON object: the js settings the tags suggest (see `js_tags::suggest`).
 //! Without FILE it reads the `*.php` and `*.tpl` files `git ls-files` lists in DIR.
 
 use std::{
@@ -8,16 +9,51 @@ use std::{
 	process::Command,
 };
 
+/// The `.htaccess` files the repository tracks, and the js settings the tags suggest (see `js_tags::suggest`).
+fn print_suggestions(cfg: &js_tags::Config, scans: Vec<(String, Vec<js_tags::Record>)>) {
+	let records: Vec<js_tags::Record> = scans.into_iter().flat_map(|(_, records)| records).collect();
+	let listed = Command::new("git")
+		.args([
+			"-C",
+			&cfg.root,
+			"ls-files",
+			"-z",
+			"--",
+			":(glob)**/.htaccess",
+		])
+		.output();
+	let htaccess_files: Vec<String> = match listed {
+		Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+			.split('\0')
+			.filter(|f| !f.is_empty())
+			.map(str::to_owned)
+			.collect(),
+		_ => {
+			eprintln!(
+				"git ls-files failed in {}: no .htaccess files are suggested",
+				cfg.root
+			);
+			Vec::new()
+		}
+	};
+	let htaccess = js_tags::find_htaccess(&cfg.root, &htaccess_files);
+	let out = js_tags::suggest(cfg, &records, &htaccess);
+	println!("{}", serde_json::to_string_pretty(&out).expect("json"));
+}
+
 fn main() {
 	let mut args = std::env::args().skip(1);
 	let mut root = PathBuf::from(".");
 	let mut files: Vec<String> = Vec::new();
 	let mut with_reach = true;
+	let mut suggest = false;
 	while let Some(arg) = args.next() {
 		if arg == "--root" {
 			root = PathBuf::from(args.next().expect("--root needs a directory"));
 		} else if arg == "--no-reach" {
 			with_reach = false;
+		} else if arg == "--suggest" {
+			suggest = true;
 		} else {
 			files.push(arg);
 		}
@@ -49,6 +85,7 @@ fn main() {
 			.map(str::to_owned)
 			.collect();
 	}
+	let with_reach = with_reach && !suggest;
 	let mut index = js_tags::Index::new(&cfg.root);
 	if with_reach {
 		index.build();
@@ -68,6 +105,10 @@ fn main() {
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
 		let records = store.get(&rel).records.clone();
 		scans.push((rel, records));
+	}
+	if suggest {
+		print_suggestions(&cfg, scans);
+		return;
 	}
 	let helpers = js_tags::HelperIndex::new(scans.iter().flat_map(|(_, records)| records.iter()));
 	let (annotator_helpers, plain_helpers) = if with_reach {
