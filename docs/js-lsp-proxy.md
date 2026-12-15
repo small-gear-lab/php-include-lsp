@@ -33,15 +33,19 @@ everything but the bodies of the inline scripts written over with spaces (`vdoc.
   same position in the file, so **no position is mapped, in either direction**.
 - A PHP island inside a script is written over too: with `0` and spaces when it prints something (`var a = <?= $x ?>;` stays valid
   JavaScript, also inside a string), with spaces when it is code (`<?php if ($a) { ?>`).
-- Which parts are inline scripts and which are PHP islands comes from `js_tags::inline_scripts`, that is from the syntax tree of the file.
+- Event attributes (`onclick="..."`, `href="javascript:..."`) are part of the virtual document too: the value stays where it is, HTML
+  entities in it are written back as characters (`&quot;` becomes `"` and spaces, so the length is kept), and `;` takes the place of
+  the closing quote so that two handlers cannot run together.
+- Which parts are scripts, handlers and PHP islands comes from `js_tags::inline_scripts`, that is from the syntax tree of the file.
 
 ## The mirror workspace
 
 The server finds `tsconfig.json` from the place of a file, not from the workspace root, so the documents have to be below a directory
-that has one. The proxy tells the server that its workspace is the **mirror**, a directory that holds nothing but a `tsconfig.json`
-(`allowJs`, `checkJs`, `include: ["**/*.js"]`). The files of the repository are opened there with `didOpen`, from memory; nothing is copied.
+that has one. The proxy tells the server that its workspace is the **mirror**. The mirror has one directory for each **project**
+(`p0`, `p1`, ... for the pages, or the mirror itself for `--preload`), each with a `tsconfig.json` and nothing else (`allowJs`,
+`checkJs`, `include: ["**/*.js"]`). The files of the repository are opened there with `didOpen`, from memory; nothing is copied.
 
-- `x.js` is shown as `<mirror>/x.js`, `x.tpl` as `<mirror>/x.tpl.js`.
+- `x.js` is shown as `<project>/x.js`, `x.tpl` as `<project>/x.tpl.js`.
 - Everything that comes back is written with the paths of the repository again (`mirror.rs`): locations, symbols, diagnostics.
 - A file outside the repository is passed on unchanged.
 
@@ -51,40 +55,66 @@ that has one. The proxy tells the server that its workspace is the **mirror**, a
 |---|---|---|
 | client | `initialize` | the repository root is remembered, the server is told the mirror as its workspace and that the client can pull diagnostics |
 | client | `initialized` | passed on; then the files of `--preload` are opened in the mirror |
-| client | `didOpen` / `didChange` / `didClose` | the document is shown as its virtual document (a script as it is); a change is sent as the whole text |
+| client | `workspace/executeCommand` | `js-lsp-proxy.setPage` and `js-lsp-proxy.pages` (below) are answered by the proxy |
+| client | `didOpen` / `didChange` / `didClose` | the document is shown as its virtual document (a script as it is) in every project that has the file; a change is sent as the whole text |
 | client | `didSave`, `didChangeWorkspaceFolders`, `didChangeConfiguration` | dropped: they say nothing about the mirror |
-| client | any request with `textDocument.uri` | the uri is the mirror's; the position is the same |
+| client | any request with `textDocument.uri` | the file is shown in the project of its page (opened there with the whole page if it is not yet); the uri is the project's, the position is the same |
 | server | requests (`workspace/configuration`, ...) | answered by the proxy |
-| server | `publishDiagnostics` | only for the documents the client opened (the preloaded ones are not its business) |
+| server | `publishDiagnostics` | only for the documents the client opened, and only from the project they are shown in |
 | server | everything else | the mirror paths are written back |
-| server | the answer to `initialize` | `textDocumentSync` is `{openClose: true, change: Full}`, because the virtual document is made from the whole text |
+| server | the answer to `initialize` | `textDocumentSync` is `{openClose: true, change: Full}`, because the virtual document is made from the whole text; `executeCommandProvider` lists the two commands |
 
-## What the server knows
+## Pages
 
-The server only knows the documents it was told: the ones the client opened and the files of `--preload`. With `--preload js/` the
-globals of every script of the directory are known, which is what a legacy page needs (`window` is shared by all scripts).
+With `--pages` the proxy makes one project for each page. A page is an entry point (a file that nothing includes) and everything it
+includes: the scripts that the files load (`<script src>` and `$_header['js']` pushes), the scripts that PHP includes into an inline
+script (`<script><?php include 'x.js'; ?></script>`), and the files that have inline scripts or event attributes (`js_tags::PageCache`).
+The globals of a legacy page are one scope, so the project of a page is exactly the files the browser would run, whatever their order.
 
-The scripts of one page are the right set, not the scripts of a directory: two files that define the same global (as
-`loan_simulator.js` and `loan_simulator_multi.js` do) make `definition` return both. Choosing the set of a page needs the pages a
-script belongs to (`reach` of js-tags) and is the next step.
+The same global defined by two scripts is then ambiguous only where it really is: the page that loads `loan_simulator.js` is shown that
+one, the page that loads `loan_simulator_multi.js` the other, and a page that loads both gets both answers. With `--preload` (one
+project for a directory) every duplicate is ambiguous.
+
+Which page a file is shown in:
+
+1. the page the client chose with `js-lsp-proxy.setPage` (a file that the page does not list is opened in it, so that it can be asked
+   about from there);
+2. otherwise the first entry point above the file (a template is in many pages: the first of `reach.entries`), or the first page of
+   the files that load the script.
+
+The commands (`workspace/executeCommand`, answered by the proxy, not by the server):
+
+| command | arguments | result |
+|---|---|---|
+| `js-lsp-proxy.setPage` | `[entry]` (a repository-relative path or a uri; `""` clears the choice) | `{"page": entry}` |
+| `js-lsp-proxy.pages` | `[file]` (a uri or a path) | `{"entries": [...], "shown": entry or null, "chosen": entry or null}` |
+
+Limits of the pages:
+
+- the workspace of the client must be the repository that has the mapping file (`.intelephense-inject.json`): the paths of the include
+  graph and of the client have to be the same;
+- every include is followed, also the ones in the branches of an `if`: a page may get more scripts than it runs;
+- an include with a variable is not followed (it is counted in `PageSet::fuzzy_skipped`);
+- the include graph is built when the first page is asked for (about 6 seconds for mansion-review.jp);
+- `workspace/symbol` is asked of the server as a whole, so it lists the symbols of every project that is open.
 
 ## Not done yet
 
-- the set of scripts of one page (a mirror project for each page), instead of `--preload`,
-- event attributes (`onclick="..."`, `href="javascript:..."`) as part of the virtual document (they fit the same scheme: the value of
-  the attribute stays, the rest is written over),
-- scripts that are written by a PHP string (`$_header['js'][] = '<script>...'`),
+- scripts that are written by a PHP string (`$_header['js'][] = '<script>...'`) are not part of the virtual document,
 - incremental text synchronization (the client is asked to send the whole text),
-- waiting for the project to be loaded: a request that comes too early gets an empty answer (the test repeats it).
+- waiting for the project to be loaded: a request that comes too early gets an empty answer (the test repeats it),
+- the server is not told that a script it has open changed on disk (only what the client sends),
+- the includes in the branches of an `if` are not told apart.
 
 ## Run and test
 
 ```
-js-lsp-proxy [--server CMD] [--server-arg ARG ...] [--mirror DIR] [--preload PATH ...]
+js-lsp-proxy [--server CMD] [--server-arg ARG ...] [--mirror DIR] [--pages | --preload PATH ...]
 ```
 
 The default server is `tsc --lsp --stdio`. `--mirror` defaults to a directory of the temporary directory that is removed at the end.
 
 - `cargo test -p js-lsp-proxy`: the virtual document, the paths and every message of the proxy, with no language server.
 - `test/js_lsp_proxy_e2e.py`: against a real `tsc` (`JS_LSP_TSC=...`; skipped without it): the definition of a script function from the
-  inline script of a template, and the references of the script that list the call in the template, at the position in the template.
+  inline script and from an event attribute of a template, the references of the script at the positions in the template, and, with
+  `--pages`, two scripts that define the same global: each page is shown its own, and `js-lsp-proxy.setPage` switches.

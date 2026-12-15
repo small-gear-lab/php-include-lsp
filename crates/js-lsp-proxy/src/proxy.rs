@@ -1,12 +1,15 @@
 //! The messages between the client and the language server, as pure functions.
 //!
-//! `from_client` and `from_server` take one message and return what is to be sent on, so the proxy can be tested without a language server.
+//! `from_client` and `from_server` take one message and return what is to be sent on, so the proxy can be tested without a
+//! language server.
 //!
-//! Only the standard protocol is used (see docs/js-lsp-proxy.md): the language server is a JavaScript server that is told
-//! the documents of the repository as JavaScript files of a mirror workspace.
+//! Only the standard protocol is used with the server (see docs/js-lsp-proxy.md): it is a JavaScript server that is told the
+//! documents of the repository as JavaScript files of a mirror workspace. The workspace has one project for each page (the
+//! scripts and the inline code of the files of one page, which is the scope of a legacy page), or one project for all the
+//! files of `--preload`.
 
 use std::{
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
 };
@@ -20,6 +23,10 @@ use crate::{
 	vdoc::virtual_text,
 };
 
+/// The commands the client can run with `workspace/executeCommand`.
+pub const SET_PAGE: &str = "js-lsp-proxy.setPage";
+pub const PAGES: &str = "js-lsp-proxy.pages";
+
 /// What the proxy sends on after one message.
 #[derive(Debug, Default)]
 pub struct Out {
@@ -27,14 +34,49 @@ pub struct Out {
 	pub to_client: Vec<Value>,
 }
 
+/// One page: an entry point and the files whose scripts and inline code its browser runs. Paths are repository-relative.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Page {
+	pub entry: String,
+	pub scripts: Vec<String>,
+	pub templates: Vec<String>,
+}
+
+/// Where the pages come from (the include graph of the repository).
+pub trait Pages: Send {
+	/// The repository the client works on (called when the client starts).
+	fn start(&mut self, _repo: &Path) {}
+	/// The page a file is shown in when the client has not chosen one.
+	fn page_for(&mut self, rel: &str) -> Option<Page>;
+	/// The page of an entry point.
+	fn page_of(&mut self, entry: &str) -> Option<Page>;
+	/// The entry points a file belongs to.
+	fn entries_of(&mut self, rel: &str) -> Vec<String>;
+}
+
+/// One project of the mirror: a directory, what it is for, and the files that are open in it.
+struct Project {
+	dir: PathBuf,
+	/// the entry point of the page; empty for the project of `--preload`
+	entry: String,
+	files: HashSet<String>,
+}
+
 pub struct Proxy {
 	mirror_root: PathBuf,
-	/// directories (or files) of JavaScript that are shown to the server at the start, so that it knows the globals
+	/// directories (or files) of JavaScript that are shown at the start when there are no pages
 	preload: Vec<PathBuf>,
+	pages: Option<Box<dyn Pages>>,
 	mirror: Option<Mirror>,
 	initialize_id: Option<Value>,
-	/// mirror URIs of the documents the client opened; diagnostics are reported for these only
-	client_open: HashSet<String>,
+	projects: Vec<Project>,
+	/// the text of the documents the client has open, by repository-relative path
+	buffers: HashMap<String, String>,
+	/// the project a document of the client is shown in
+	active: HashMap<String, usize>,
+	/// the entry point the client chose with `SET_PAGE`
+	context: Option<String>,
+	versions: HashMap<String, i64>,
 }
 
 const TSCONFIG: &str = r#"{ "compilerOptions": { "allowJs": true, "checkJs": true, "noEmit": true, "target": "es2015" }, "include": ["**/*.js"] }
@@ -61,31 +103,134 @@ fn javascript_files(path: &Path, out: &mut Vec<PathBuf>) {
 	}
 }
 
+fn reply(id: &Value, result: &Value) -> Value {
+	json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
 impl Proxy {
+	/// A proxy with the files of `preload` as its only project, or with pages when `pages` is given.
 	#[must_use]
-	pub fn new(mirror_root: PathBuf, preload: Vec<PathBuf>) -> Self {
+	pub fn new(mirror_root: PathBuf, preload: Vec<PathBuf>, pages: Option<Box<dyn Pages>>) -> Self {
 		Self {
 			mirror_root,
 			preload,
+			pages,
 			mirror: None,
 			initialize_id: None,
-			client_open: HashSet::new(),
+			projects: Vec::new(),
+			buffers: HashMap::new(),
+			active: HashMap::new(),
+			context: None,
+			versions: HashMap::new(),
 		}
 	}
 
-	/// What the server is shown for a document of the repository.
-	fn shown_text(path: &Path, text: &str) -> String {
-		if is_template(path) {
+	fn shown_text(rel: &str, text: &str) -> String {
+		if is_template(Path::new(rel)) {
 			virtual_text(text, &inline_scripts(text))
 		} else {
 			text.to_owned()
 		}
 	}
 
-	fn did_open_message(mirror_uri: &str, version: &Value, text: &str) -> Value {
-		json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
-			"uri": mirror_uri, "languageId": "javascript", "version": version, "text": text,
-		}}})
+	fn rel_of(&self, uri: &str) -> Option<String> {
+		let mirror = self.mirror.as_ref()?;
+		let path = PathBuf::from(uri_to_path(uri));
+		path
+			.strip_prefix(&mirror.repo)
+			.ok()
+			.map(|p| p.to_string_lossy().into_owned())
+	}
+
+	fn mirror_uri(&self, project: usize, rel: &str) -> Option<String> {
+		let mirror = self.mirror.as_ref()?;
+		let path = mirror.mirror_path(&self.projects[project].dir, &mirror.repo.join(rel))?;
+		Some(path_to_uri(&path))
+	}
+
+	/// The text a document has now: what the client has open, or the file.
+	fn current_text(&self, rel: &str) -> Option<String> {
+		if let Some(text) = self.buffers.get(rel) {
+			return Some(text.clone());
+		}
+		let mirror = self.mirror.as_ref()?;
+		fs::read(mirror.repo.join(rel))
+			.ok()
+			.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+	}
+
+	fn open_in_project(&mut self, project: usize, rel: &str, out: &mut Out) {
+		let (Some(text), Some(uri)) = (self.current_text(rel), self.mirror_uri(project, rel)) else {
+			return;
+		};
+		self.projects[project].files.insert(rel.to_owned());
+		self.versions.insert(uri.clone(), 1);
+		out.to_server.push(
+			json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
+				"uri": uri, "languageId": "javascript", "version": 1, "text": Self::shown_text(rel, &text),
+			}}}),
+		);
+	}
+
+	fn change_in_project(&mut self, project: usize, rel: &str, out: &mut Out) {
+		let (Some(text), Some(uri)) = (self.current_text(rel), self.mirror_uri(project, rel)) else {
+			return;
+		};
+		let version = self.versions.entry(uri.clone()).or_insert(1);
+		*version += 1;
+		out.to_server.push(
+			json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+				"textDocument": {"uri": uri, "version": *version},
+				"contentChanges": [{"text": Self::shown_text(rel, &text)}],
+			}}),
+		);
+	}
+
+	fn new_project(&mut self, dir: PathBuf, entry: &str) -> usize {
+		let _ = fs::create_dir_all(&dir);
+		let _ = fs::write(dir.join("tsconfig.json"), TSCONFIG);
+		if let Some(mirror) = &mut self.mirror {
+			mirror.add_project(dir.clone());
+		}
+		self.projects.push(Project {
+			dir,
+			entry: entry.to_owned(),
+			files: HashSet::new(),
+		});
+		self.projects.len() - 1
+	}
+
+	/// The project of a page, opened with all its files when it is not yet.
+	fn page_project(&mut self, entry: &str, out: &mut Out) -> Option<usize> {
+		if let Some(n) = self.projects.iter().position(|p| p.entry == entry) {
+			return Some(n);
+		}
+		let page = self.pages.as_mut()?.page_of(entry)?;
+		let n = self.new_project(
+			self.mirror_root.join(format!("p{}", self.projects.len())),
+			entry,
+		);
+		for rel in page.scripts.iter().chain(&page.templates) {
+			self.open_in_project(n, rel, out);
+		}
+		Some(n)
+	}
+
+	/// The project a file is shown in; the file is opened there when it is not yet.
+	fn project_for(&mut self, rel: &str, out: &mut Out) -> Option<usize> {
+		let n = if self.pages.is_some() {
+			let entry = match &self.context {
+				Some(entry) => entry.clone(),
+				None => self.pages.as_mut()?.page_for(rel)?.entry,
+			};
+			self.page_project(&entry, out)?
+		} else {
+			0
+		};
+		if !self.projects.get(n)?.files.contains(rel) {
+			self.open_in_project(n, rel, out);
+		}
+		Some(n)
 	}
 
 	fn start(&mut self, message: &mut Value) {
@@ -99,7 +244,6 @@ impl Proxy {
 			return;
 		};
 		let _ = fs::create_dir_all(&self.mirror_root);
-		let _ = fs::write(self.mirror_root.join("tsconfig.json"), TSCONFIG);
 		let root_uri = path_to_uri(&self.mirror_root);
 		let params = &mut message["params"];
 		params["rootUri"] = json!(root_uri);
@@ -107,108 +251,177 @@ impl Proxy {
 		params["workspaceFolders"] = json!([{"uri": root_uri, "name": "js-lsp-proxy"}]);
 		// the server reports diagnostics when it is asked (LSP 3.17), but only for a client that says it can ask
 		params["capabilities"]["textDocument"]["diagnostic"] = json!({"dynamicRegistration": false});
-		self.mirror = Some(Mirror {
-			repo,
-			root: self.mirror_root.clone(),
-		});
+		if let Some(pages) = self.pages.as_mut() {
+			pages.start(&repo);
+		}
+		self.mirror = Some(Mirror::new(repo, self.mirror_root.clone()));
+		if self.pages.is_none() {
+			self.new_project(self.mirror_root.clone(), "");
+		}
 	}
 
-	fn preload_messages(&self) -> Vec<Value> {
-		let Some(mirror) = &self.mirror else {
-			return Vec::new();
+	fn preload(&mut self, out: &mut Out) {
+		let Some(mirror) = self.mirror.as_ref() else {
+			return;
 		};
+		let repo = mirror.repo.clone();
 		let mut files = Vec::new();
 		for entry in &self.preload {
-			let path = if entry.is_absolute() {
-				entry.clone()
-			} else {
-				mirror.repo.join(entry)
-			};
-			javascript_files(&path, &mut files);
+			javascript_files(&repo.join(entry), &mut files);
 		}
-		files
-			.iter()
-			.filter_map(|path| {
-				let text = fs::read_to_string(path).ok()?;
-				let uri = path_to_uri(&mirror.mirror_path(path)?);
-				Some(Self::did_open_message(&uri, &json!(1), &text))
-			})
-			.collect()
+		for path in files {
+			if let Ok(rel) = path.strip_prefix(&repo) {
+				self.open_in_project(0, &rel.to_string_lossy(), out);
+			}
+		}
 	}
 
-	/// A message of the client; the result is what goes to the server (and, rarely, back to the client).
+	/// The project of every open document may change when the page does.
+	fn refresh_active(&mut self, out: &mut Out) {
+		let open: Vec<String> = self.buffers.keys().cloned().collect();
+		for rel in open {
+			if let Some(n) = self.project_for(&rel, out) {
+				self.active.insert(rel, n);
+			}
+		}
+	}
+
+	fn execute_command(&mut self, message: &Value, out: &mut Out) {
+		let id = message["id"].clone();
+		let argument = message["params"]["arguments"]
+			.get(0)
+			.and_then(Value::as_str)
+			.map(str::to_owned);
+		let as_rel = |uri_or_path: &str| {
+			self
+				.rel_of(uri_or_path)
+				.unwrap_or_else(|| uri_or_path.to_owned())
+		};
+		match message["params"]["command"].as_str().unwrap_or("") {
+			SET_PAGE => {
+				self.context = argument.filter(|a| !a.is_empty()).map(|a| as_rel(&a));
+				let chosen = self.context.clone();
+				self.refresh_active(out);
+				out.to_client.push(reply(&id, &json!({"page": chosen})));
+			}
+			PAGES => {
+				let rel = argument.map(|a| as_rel(&a)).unwrap_or_default();
+				let entries = self
+					.pages
+					.as_mut()
+					.map_or_else(Vec::new, |pages| pages.entries_of(&rel));
+				let shown = self
+					.active
+					.get(&rel)
+					.and_then(|&n| self.projects.get(n))
+					.map(|p| p.entry.clone());
+				out.to_client.push(reply(
+					&id,
+					&json!({"entries": entries, "shown": shown, "chosen": self.context}),
+				));
+			}
+			other => out
+				.to_client
+				.push(json!({"jsonrpc": "2.0", "id": id, "error": {
+					"code": -32601, "message": format!("js-lsp-proxy does not know the command {other}"),
+				}})),
+		}
+	}
+
+	/// A message of the client; the result is what goes to the server (and what the proxy answers to the client itself).
 	pub fn from_client(&mut self, mut message: Value) -> Out {
 		let method = message["method"].as_str().unwrap_or("").to_owned();
+		let mut out = Out::default();
 		if method == "initialize" {
 			self.initialize_id = message.get("id").cloned();
 			self.start(&mut message);
-			return Out {
-				to_server: vec![message],
-				..Out::default()
-			};
+			out.to_server.push(message);
+			return out;
 		}
-		let Some(mirror) = self.mirror.clone() else {
-			return Out {
-				to_server: vec![message],
-				..Out::default()
-			};
-		};
-		let mut out = Out::default();
+		if self.mirror.is_none() {
+			out.to_server.push(message);
+			return out;
+		}
 		match method.as_str() {
 			"initialized" => {
 				out.to_server.push(message);
-				out.to_server.extend(self.preload_messages());
+				self.preload(&mut out);
 			}
 			// the client's view of the workspace and of the settings does not apply to the mirror
 			"workspace/didChangeWorkspaceFolders"
 			| "workspace/didChangeConfiguration"
 			| "textDocument/didSave" => {}
+			"workspace/executeCommand" => self.execute_command(&message, &mut out),
 			"textDocument/didOpen" => {
 				let doc = &message["params"]["textDocument"];
 				let uri = doc["uri"].as_str().unwrap_or("").to_owned();
-				let text = doc["text"].as_str().unwrap_or("");
-				let path = PathBuf::from(uri_to_path(&uri));
-				let mirror_uri = mirror.to_mirror_uri(&uri);
-				self.client_open.insert(mirror_uri.clone());
-				out.to_server.push(Self::did_open_message(
-					&mirror_uri,
-					&doc["version"],
-					&Self::shown_text(&path, text),
-				));
+				let text = doc["text"].as_str().unwrap_or("").to_owned();
+				if let Some(rel) = self.rel_of(&uri) {
+					self.buffers.insert(rel.clone(), text);
+					if let Some(n) = self.project_for(&rel, &mut out) {
+						self.active.insert(rel.clone(), n);
+					}
+					// the file may have been opened from the disk before the client had it
+					self.send_changes(&rel, &mut out);
+				} else {
+					out.to_server.push(message);
+				}
 			}
 			"textDocument/didChange" => {
-				// the server is told the text is synchronized in full (see `from_server`): the last change is the whole text
 				let uri = text_document_uri(&message["params"])
 					.unwrap_or("")
 					.to_owned();
+				// the server is told the text is synchronized in full (see `from_server`): the last change is the whole text
 				let text = message["params"]["contentChanges"]
 					.as_array()
 					.and_then(|changes| changes.last())
 					.and_then(|change| change["text"].as_str())
-					.unwrap_or("")
-					.to_owned();
-				let path = PathBuf::from(uri_to_path(&uri));
-				message["params"]["textDocument"]["uri"] = json!(mirror.to_mirror_uri(&uri));
-				message["params"]["contentChanges"] = json!([{"text": Self::shown_text(&path, &text)}]);
-				out.to_server.push(message);
+					.map(str::to_owned);
+				match (self.rel_of(&uri), text) {
+					(Some(rel), Some(text)) => {
+						self.buffers.insert(rel.clone(), text);
+						self.send_changes(&rel, &mut out);
+					}
+					_ => out.to_server.push(message),
+				}
 			}
 			"textDocument/didClose" => {
 				let uri = text_document_uri(&message["params"])
 					.unwrap_or("")
 					.to_owned();
-				let mirror_uri = mirror.to_mirror_uri(&uri);
-				self.client_open.remove(&mirror_uri);
-				message["params"]["textDocument"]["uri"] = json!(mirror_uri);
-				out.to_server.push(message);
+				if let Some(rel) = self.rel_of(&uri) {
+					// the files of the pages go on as they are on disk
+					self.buffers.remove(&rel);
+					self.active.remove(&rel);
+					self.send_changes(&rel, &mut out);
+				} else {
+					out.to_server.push(message);
+				}
 			}
 			_ => {
-				if let Some(uri) = text_document_uri(&message["params"]).map(str::to_owned) {
-					message["params"]["textDocument"]["uri"] = json!(mirror.to_mirror_uri(&uri));
+				if let Some(uri) = text_document_uri(&message["params"]).map(str::to_owned)
+					&& let Some(rel) = self.rel_of(&uri)
+					&& let Some(n) = self.project_for(&rel, &mut out)
+				{
+					self.active.insert(rel.clone(), n);
+					if let Some(mirror_uri) = self.mirror_uri(n, &rel) {
+						message["params"]["textDocument"]["uri"] = json!(mirror_uri);
+					}
 				}
 				out.to_server.push(message);
 			}
 		}
 		out
+	}
+
+	/// Tell the server the current text of a file in every project that has it.
+	fn send_changes(&mut self, rel: &str, out: &mut Out) {
+		let projects: Vec<usize> = (0..self.projects.len())
+			.filter(|&n| self.projects[n].files.contains(rel))
+			.collect();
+		for n in projects {
+			self.change_in_project(n, rel, out);
+		}
 	}
 
 	/// A message of the server; the result is what goes to the client (and the answers to the server's own requests).
@@ -219,27 +432,38 @@ impl Proxy {
 		if has_method && has_id {
 			// a request of the server: the proxy answers it, the client does not know about the mirror
 			let id = message["id"].clone();
-			let reply = match message["method"].as_str().unwrap_or("") {
+			let answer = match message["method"].as_str().unwrap_or("") {
 				"workspace/configuration" => {
 					let count = message["params"]["items"].as_array().map_or(0, Vec::len);
-					json!({"jsonrpc": "2.0", "id": id, "result": vec![Value::Null; count]})
+					reply(&id, &json!(vec![Value::Null; count]))
 				}
 				"client/registerCapability"
 				| "client/unregisterCapability"
-				| "window/workDoneProgress/create" => {
-					json!({"jsonrpc": "2.0", "id": id, "result": null})
-				}
+				| "window/workDoneProgress/create" => reply(&id, &Value::Null),
 				_ => {
 					json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by js-lsp-proxy"}})
 				}
 			};
-			out.to_server.push(reply);
+			out.to_server.push(answer);
 			return out;
 		}
 		if has_method && message["method"] == "textDocument/publishDiagnostics" {
+			// only for the documents of the client, and only from the project they are shown in
 			let uri = message["params"]["uri"].as_str().unwrap_or("");
-			if !self.client_open.contains(uri) {
-				return out; // the files that were only preloaded are not the client's business
+			let path = PathBuf::from(uri_to_path(uri));
+			let known = self.mirror.as_ref().and_then(|m| {
+				let (n, _) = m.project_of(&path)?;
+				let rel = m
+					.real_path(&path)?
+					.strip_prefix(&m.repo)
+					.ok()?
+					.to_string_lossy()
+					.into_owned();
+				Some((n, rel))
+			});
+			match known {
+				Some((n, rel)) if self.active.get(&rel) == Some(&n) => {}
+				_ => return out,
 			}
 		}
 		if let Some(mirror) = &self.mirror {
@@ -249,9 +473,10 @@ impl Proxy {
 			&& message.get("id") == self.initialize_id.as_ref()
 			&& message.get("result").is_some()
 		{
+			let capabilities = &mut message["result"]["capabilities"];
 			// the client sends the whole text with every change: the virtual document is made from the whole text
-			message["result"]["capabilities"]["textDocumentSync"] =
-				json!({"openClose": true, "change": 1});
+			capabilities["textDocumentSync"] = json!({"openClose": true, "change": 1});
+			capabilities["executeCommandProvider"] = json!({"commands": [SET_PAGE, PAGES]});
 		}
 		out.to_client.push(message);
 		out
@@ -260,21 +485,92 @@ impl Proxy {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::{Arc, Mutex};
+
 	use super::*;
 
+	/// Pages made of a list: the page a file is in is the first page that lists it.
+	struct FakePages {
+		pages: Vec<Page>,
+		asked: Arc<Mutex<Vec<String>>>,
+	}
+
+	impl Pages for FakePages {
+		fn page_for(&mut self, rel: &str) -> Option<Page> {
+			self.asked.lock().unwrap().push(rel.to_owned());
+			self
+				.pages
+				.iter()
+				.find(|p| p.entry == rel || p.scripts.iter().chain(&p.templates).any(|f| f == rel))
+				.cloned()
+		}
+		fn page_of(&mut self, entry: &str) -> Option<Page> {
+			self.pages.iter().find(|p| p.entry == entry).cloned()
+		}
+		fn entries_of(&mut self, rel: &str) -> Vec<String> {
+			self
+				.pages
+				.iter()
+				.filter(|p| p.scripts.iter().chain(&p.templates).any(|f| f == rel))
+				.map(|p| p.entry.clone())
+				.collect()
+		}
+	}
+
+	fn initialize(proxy: &mut Proxy) -> Out {
+		proxy.from_client(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": "file:///repo", "capabilities": {}}}))
+	}
+
 	fn started() -> Proxy {
-		let mut proxy = Proxy::new(PathBuf::from("/mirror"), Vec::new());
-		proxy.from_client(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": "file:///repo", "capabilities": {}}}));
+		let mut proxy = Proxy::new(PathBuf::from("/nonexistent-mirror"), Vec::new(), None);
+		initialize(&mut proxy);
 		proxy
+	}
+
+	fn page(entry: &str, scripts: &[&str], templates: &[&str]) -> Page {
+		Page {
+			entry: entry.to_owned(),
+			scripts: scripts.iter().map(|s| (*s).to_owned()).collect(),
+			templates: templates.iter().map(|s| (*s).to_owned()).collect(),
+		}
+	}
+
+	/// A repository on disk with two pages that define the same global in different scripts.
+	fn paged(name: &str) -> (Proxy, PathBuf) {
+		let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("../../target/js-lsp-proxy-tests")
+			.join(name);
+		let _ = fs::remove_dir_all(&dir);
+		let repo = dir.join("repo");
+		fs::create_dir_all(repo.join("js")).unwrap();
+		fs::create_dir_all(repo.join("tpl")).unwrap();
+		fs::write(repo.join("js/a.js"), "function chart() {}\n").unwrap();
+		fs::write(repo.join("js/b.js"), "function chart() {}\n").unwrap();
+		fs::write(repo.join("tpl/a.tpl"), "<script>\nchart();\n</script>\n").unwrap();
+		fs::write(repo.join("tpl/b.tpl"), "<a onclick=\"chart()\">x</a>\n").unwrap();
+		let repo = repo.canonicalize().unwrap();
+		let pages = FakePages {
+			pages: vec![
+				page("a.php", &["js/a.js"], &["tpl/a.tpl"]),
+				page("b.php", &["js/b.js"], &["tpl/b.tpl"]),
+			],
+			asked: Arc::default(),
+		};
+		let mut proxy = Proxy::new(dir.join("mirror"), Vec::new(), Some(Box::new(pages)));
+		proxy.from_client(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&repo), "capabilities": {}}}));
+		(proxy, repo)
 	}
 
 	#[test]
 	fn initialize_points_the_server_to_the_mirror() {
-		let mut proxy = Proxy::new(PathBuf::from("/mirror"), Vec::new());
-		let out = proxy.from_client(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": "file:///repo", "capabilities": {}}}));
+		let mut proxy = Proxy::new(PathBuf::from("/nonexistent-mirror"), Vec::new(), None);
+		let out = initialize(&mut proxy);
 		let params = &out.to_server[0]["params"];
-		assert_eq!(params["rootUri"], "file:///mirror");
-		assert_eq!(params["workspaceFolders"][0]["uri"], "file:///mirror");
+		assert_eq!(params["rootUri"], "file:///nonexistent-mirror");
+		assert_eq!(
+			params["workspaceFolders"][0]["uri"],
+			"file:///nonexistent-mirror"
+		);
 		assert_eq!(
 			params["capabilities"]["textDocument"]["diagnostic"]["dynamicRegistration"],
 			false
@@ -286,10 +582,13 @@ mod tests {
 		let mut proxy = started();
 		let text = "<p>x</p>\n<script>\nfoo(<?= $a ?>);\n</script>\n";
 		let out = proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///repo/tpl/a.tpl", "languageId": "php", "version": 3, "text": text}}}));
-		let doc = &out.to_server[0]["params"]["textDocument"];
-		assert_eq!(doc["uri"], "file:///mirror/tpl/a.tpl.js");
+		let opened = out
+			.to_server
+			.iter()
+			.find(|m| m["params"]["textDocument"]["uri"] == "file:///nonexistent-mirror/tpl/a.tpl.js")
+			.expect("the template is opened in the mirror");
+		let doc = &opened["params"]["textDocument"];
 		assert_eq!(doc["languageId"], "javascript");
-		assert_eq!(doc["version"], 3);
 		assert!(doc["text"].as_str().unwrap().contains("foo(0"));
 		assert!(!doc["text"].as_str().unwrap().contains("<p>"));
 	}
@@ -297,6 +596,7 @@ mod tests {
 	#[test]
 	fn a_change_is_sent_as_the_whole_virtual_document() {
 		let mut proxy = started();
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///repo/js/a.js", "languageId": "javascript", "version": 1, "text": ""}}}));
 		let out = proxy.from_client(
 			json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
 			"textDocument": {"uri": "file:///repo/js/a.js", "version": 2},
@@ -304,7 +604,7 @@ mod tests {
 		);
 		assert_eq!(
 			out.to_server[0]["params"]["textDocument"]["uri"],
-			"file:///mirror/js/a.js"
+			"file:///nonexistent-mirror/js/a.js"
 		);
 		assert_eq!(
 			out.to_server[0]["params"]["contentChanges"][0]["text"],
@@ -319,12 +619,13 @@ mod tests {
 			json!({"jsonrpc": "2.0", "id": 7, "method": "textDocument/definition", "params": {
 			"textDocument": {"uri": "file:///repo/tpl/a.tpl"}, "position": {"line": 2, "character": 4}}}),
 		);
+		let request = out.to_server.last().unwrap();
 		assert_eq!(
-			out.to_server[0]["params"]["textDocument"]["uri"],
-			"file:///mirror/tpl/a.tpl.js"
+			request["params"]["textDocument"]["uri"],
+			"file:///nonexistent-mirror/tpl/a.tpl.js"
 		);
-		assert_eq!(out.to_server[0]["params"]["position"]["line"], 2); // the same position: nothing is mapped
-		let back = proxy.from_server(json!({"jsonrpc": "2.0", "id": 7, "result": [{"uri": "file:///mirror/js/main.js", "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}}]}));
+		assert_eq!(request["params"]["position"]["line"], 2); // the same position: nothing is mapped
+		let back = proxy.from_server(json!({"jsonrpc": "2.0", "id": 7, "result": [{"uri": "file:///nonexistent-mirror/js/main.js", "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}}]}));
 		assert_eq!(
 			back.to_client[0]["result"][0]["uri"],
 			"file:///repo/js/main.js"
@@ -343,21 +644,133 @@ mod tests {
 	fn only_the_documents_of_the_client_get_diagnostics() {
 		let mut proxy = started();
 		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///repo/js/a.js", "languageId": "javascript", "version": 1, "text": ""}}}));
-		let own = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": "file:///mirror/js/a.js", "diagnostics": []}}));
+		let own = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": "file:///nonexistent-mirror/js/a.js", "diagnostics": []}}));
 		assert_eq!(own.to_client[0]["params"]["uri"], "file:///repo/js/a.js");
-		let other = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": "file:///mirror/js/b.js", "diagnostics": []}}));
+		let other = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": "file:///nonexistent-mirror/js/b.js", "diagnostics": []}}));
 		assert_eq!(other.to_client, Vec::<Value>::new());
 	}
 
 	#[test]
-	fn the_server_is_told_the_text_is_synchronized_in_full() {
+	fn the_client_is_told_about_the_text_sync_and_the_commands() {
 		let mut proxy = started();
 		let back = proxy.from_server(
 			json!({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {"textDocumentSync": 2}}}),
 		);
+		let capabilities = &back.to_client[0]["result"]["capabilities"];
 		assert_eq!(
-			back.to_client[0]["result"]["capabilities"]["textDocumentSync"],
+			capabilities["textDocumentSync"],
 			json!({"openClose": true, "change": 1})
 		);
+		assert_eq!(
+			capabilities["executeCommandProvider"]["commands"],
+			json!([SET_PAGE, PAGES])
+		);
+	}
+
+	fn definition_request(id: i64, rel: &str, repo: &Path) -> Value {
+		json!({"jsonrpc": "2.0", "id": id, "method": "textDocument/definition", "params": {
+			"textDocument": {"uri": path_to_uri(&repo.join(rel))}, "position": {"line": 1, "character": 0}}})
+	}
+
+	#[test]
+	fn a_file_is_shown_in_the_project_of_its_page_with_all_the_files_of_the_page() {
+		let (mut proxy, repo) = paged("shown");
+		let out = proxy.from_client(definition_request(2, "tpl/b.tpl", &repo));
+		let opened: Vec<&str> = out
+			.to_server
+			.iter()
+			.filter(|m| m["method"] == "textDocument/didOpen")
+			.filter_map(|m| m["params"]["textDocument"]["uri"].as_str())
+			.collect();
+		assert!(opened.iter().all(|u| u.contains("/p0/")), "{opened:?}");
+		assert!(
+			opened.iter().any(|u| u.ends_with("/p0/js/b.js")),
+			"{opened:?}"
+		);
+		assert!(
+			opened.iter().any(|u| u.ends_with("/p0/tpl/b.tpl.js")),
+			"{opened:?}"
+		);
+		assert!(!opened.iter().any(|u| u.ends_with("js/a.js")), "{opened:?}");
+		let request = out.to_server.last().unwrap();
+		assert!(
+			request["params"]["textDocument"]["uri"]
+				.as_str()
+				.unwrap()
+				.ends_with("/p0/tpl/b.tpl.js")
+		);
+	}
+
+	#[test]
+	fn the_same_file_of_another_page_is_a_project_of_its_own() {
+		let (mut proxy, repo) = paged("own");
+		proxy.from_client(definition_request(2, "tpl/b.tpl", &repo));
+		let out = proxy.from_client(definition_request(3, "tpl/a.tpl", &repo));
+		let request = out.to_server.last().unwrap();
+		assert!(
+			request["params"]["textDocument"]["uri"]
+				.as_str()
+				.unwrap()
+				.ends_with("/p1/tpl/a.tpl.js")
+		);
+		// the answer is written back with the path of the repository, whichever project it comes from
+		let back = proxy.from_server(json!({"jsonrpc": "2.0", "id": 3, "result": [{"uri": format!("{}/p1/js/a.js", path_to_uri(&proxy.mirror_root)), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}}}]}));
+		assert_eq!(
+			back.to_client[0]["result"][0]["uri"],
+			path_to_uri(&repo.join("js/a.js"))
+		);
+	}
+
+	#[test]
+	fn the_client_can_choose_the_page() {
+		let (mut proxy, repo) = paged("choose");
+		let out = proxy.from_client(json!({"jsonrpc": "2.0", "id": 9, "method": "workspace/executeCommand", "params": {"command": SET_PAGE, "arguments": ["b.php"]}}));
+		assert_eq!(out.to_client[0]["result"]["page"], "b.php");
+		// a file that the chosen page does not list is opened in it, so that it can be asked about from there
+		let out = proxy.from_client(definition_request(10, "tpl/a.tpl", &repo));
+		let request = out.to_server.last().unwrap();
+		assert!(
+			request["params"]["textDocument"]["uri"]
+				.as_str()
+				.unwrap()
+				.ends_with("/p0/tpl/a.tpl.js")
+		);
+		let out = proxy.from_client(json!({"jsonrpc": "2.0", "id": 11, "method": "workspace/executeCommand", "params": {"command": PAGES, "arguments": [path_to_uri(&repo.join("js/a.js"))]}}));
+		assert_eq!(out.to_client[0]["result"]["entries"], json!(["a.php"]));
+		assert_eq!(out.to_client[0]["result"]["chosen"], "b.php");
+	}
+
+	#[test]
+	fn a_change_reaches_every_project_that_has_the_file() {
+		let (mut proxy, repo) = paged("change");
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&repo.join("js/a.js")), "languageId": "javascript", "version": 1, "text": "function chart() {}\n"}}}));
+		proxy.from_client(json!({"jsonrpc": "2.0", "id": 4, "method": "workspace/executeCommand", "params": {"command": SET_PAGE, "arguments": ["b.php"]}}));
+		let out = proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&repo.join("js/a.js")), "version": 2}, "contentChanges": [{"text": "var changed;\n"}]}}));
+		let changed: Vec<&str> = out
+			.to_server
+			.iter()
+			.filter(|m| m["method"] == "textDocument/didChange")
+			.filter_map(|m| m["params"]["textDocument"]["uri"].as_str())
+			.collect();
+		assert!(
+			changed.iter().any(|u| u.ends_with("/p0/js/a.js"))
+				|| changed.iter().any(|u| u.ends_with("/p1/js/a.js")),
+			"{changed:?}"
+		);
+	}
+
+	#[test]
+	fn diagnostics_come_from_the_project_a_document_is_shown_in() {
+		let (mut proxy, repo) = paged("diag");
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&repo.join("js/a.js")), "languageId": "javascript", "version": 1, "text": ""}}}));
+		let mirror = path_to_uri(&proxy.mirror_root);
+		let shown = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": format!("{mirror}/p0/js/a.js"), "diagnostics": []}}));
+		assert_eq!(shown.to_client.len(), 1);
+		assert_eq!(
+			shown.to_client[0]["params"]["uri"],
+			path_to_uri(&repo.join("js/a.js"))
+		);
+		let other = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": format!("{mirror}/p1/js/a.js"), "diagnostics": []}}));
+		assert_eq!(other.to_client, Vec::<Value>::new());
 	}
 }

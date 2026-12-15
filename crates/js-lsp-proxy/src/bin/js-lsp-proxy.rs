@@ -1,12 +1,14 @@
-//! `js-lsp-proxy [--server CMD] [--server-arg ARG ...] [--mirror DIR] [--preload PATH ...]`
+//! `js-lsp-proxy [--server CMD] [--server-arg ARG ...] [--mirror DIR] [--pages | --preload PATH ...]`
 //!
 //! A language server for the inline scripts of templates and for the scripts of a PHP repository, spoken on stdin and stdout.
 //! It starts a JavaScript language server (default: `tsc --lsp --stdio`) and stands between it and the client.
 //!
 //! * `--server CMD`, `--server-arg ARG`: the command of the language server and its arguments (repeat `--server-arg`)
 //! * `--mirror DIR`: the mirror workspace (default: a directory of the temporary directory, removed at the end)
-//! * `--preload PATH`: JavaScript files or directories (relative to the repository) that the server is shown at the start,
-//!   so that it knows the globals they define (repeat for more)
+//! * `--pages`: one project for each page (the entry point and the scripts of everything it includes), made from the include
+//!   graph of the repository; the client can choose the page with the command `js-lsp-proxy.setPage`
+//! * `--preload PATH`: instead of pages, JavaScript files or directories (relative to the repository) that the server is shown
+//!   at the start, as one project, so that it knows the globals they define (repeat for more)
 
 use std::{
 	io::{BufReader, Stdout},
@@ -18,6 +20,7 @@ use std::{
 
 use js_lsp_proxy::{
 	framing::{read_message, write_message},
+	pages::RepoPages,
 	proxy::{Out, Proxy},
 };
 
@@ -47,6 +50,7 @@ fn main() {
 	let mut server_args: Vec<String> = Vec::new();
 	let mut mirror: Option<PathBuf> = None;
 	let mut preload: Vec<PathBuf> = Vec::new();
+	let mut with_pages = false;
 	while let Some(arg) = args.next() {
 		let mut value = |name: &str| {
 			args
@@ -58,6 +62,7 @@ fn main() {
 			"--server-arg" => server_args.push(value("--server-arg")),
 			"--mirror" => mirror = Some(PathBuf::from(value("--mirror"))),
 			"--preload" => preload.push(PathBuf::from(value("--preload"))),
+			"--pages" => with_pages = true,
 			other => {
 				eprintln!("js-lsp-proxy: unknown argument {other}");
 				std::process::exit(2);
@@ -92,7 +97,11 @@ fn main() {
 		server: Mutex::new(server_in),
 		client: Mutex::new(std::io::stdout()),
 	});
-	let proxy = Arc::new(Mutex::new(Proxy::new(mirror_root.clone(), preload)));
+	let proxy = Arc::new(Mutex::new(Proxy::new(
+		mirror_root.clone(),
+		preload,
+		with_pages.then(|| Box::new(RepoPages::new()) as Box<dyn js_lsp_proxy::proxy::Pages>),
+	)));
 	let child = Arc::new(Mutex::new(child));
 
 	{
