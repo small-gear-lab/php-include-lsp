@@ -143,7 +143,7 @@ attribute_at = {'line': 5, 'character': column(lines[5], 'show_chart')}
 # ---- one project with every script ----
 proxy = Proxy('--preload', 'js')
 init = proxy.start()
-check('the client is told the text is synchronized in full', init['capabilities']['textDocumentSync'] == {'openClose': True, 'change': 1}, init['capabilities'].get('textDocumentSync'))
+check('the client is told the text is synchronized by ranges', init['capabilities']['textDocumentSync'] == {'openClose': True, 'change': 2, 'save': {}}, init['capabilities'].get('textDocumentSync'))
 proxy.open('tpl/page.tpl', tpl)
 found = proxy.locations('textDocument/definition', 'tpl/page.tpl', inline_at)
 check('preload: definition from an inline script (the two scripts both define the function)', found == [('js/lib.js', 0, 9), ('js/other.js', 0, 9)], found)
@@ -152,6 +152,24 @@ check('preload: definition from an event attribute, after HTML entities', found 
 refs = proxy.locations('textDocument/references', 'js/lib.js', {'line': 0, 'character': 10}, {'context': {'includeDeclaration': False}})
 check('preload: references list the inline call and the attribute call at their positions in the template',
       ('tpl/page.tpl', 3, inline_at['character']) in refs and ('tpl/page.tpl', 5, attribute_at['character']) in refs, refs)
+# a script that changed on disk (the client does not have it open): the server is told when the next question comes
+lib_text = open(os.path.join(repo, 'js/lib.js')).read()
+write('js/lib.js', lib_text.replace('show_chart', 'show_chart_renamed'))
+time.sleep(1)
+found = proxy.locations('textDocument/definition', 'tpl/page.tpl', attribute_at)
+check('changes: a script that changed on disk is shown as it is now', found == [('js/other.js', 0, 9)], found)
+write('js/lib.js', lib_text)
+time.sleep(1)
+found = proxy.locations('textDocument/definition', 'tpl/page.tpl', attribute_at)
+check('changes: ... and again when it changed back', found == [('js/lib.js', 0, 9), ('js/other.js', 0, 9)], found)
+# an edit by a range (the client has the template open): a function defined in the inline script, on a line that is new
+proxy.send({'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {
+    'textDocument': {'uri': 'file://' + os.path.join(repo, 'tpl/page.tpl'), 'version': 2},
+    'contentChanges': [{'range': {'start': {'line': 2, 'character': 0}, 'end': {'line': 2, 'character': 0}}, 'text': 'function local_fn() {}\nlocal_fn();\n'}]}})
+found = proxy.locations('textDocument/definition', 'tpl/page.tpl', {'line': 3, 'character': 1})
+check('changes: an edit by a range is in the virtual document (a new function is found, at its line)', found == [('tpl/page.tpl', 2, 9)], found)
+found = proxy.locations('textDocument/definition', 'tpl/page.tpl', {'line': attribute_at['line'] + 2, 'character': attribute_at['character']})
+check('changes: ... and the lines after it have moved', found == [('js/lib.js', 0, 9), ('js/other.js', 0, 9)], found)
 proxy.stop()
 
 # ---- one project for each page ----

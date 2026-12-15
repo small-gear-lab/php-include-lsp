@@ -374,8 +374,8 @@ vim.filetype.add({ extension = { tpl = 'php' } })
 
 Run it next to the Intelephense client: Intelephense answers for the PHP of a template, `js-lsp-proxy` for its scripts. The client may
 use any language id for a template. On a page that loads two scripts that define the same global, the command `js-lsp-proxy.setPage`
-(`workspace/executeCommand`) chooses the page a file is shown in. The proxy asks the client for the whole text of a buffer on every
-change, and a change of a script on disk is not noticed until the file is opened again.
+(`workspace/executeCommand`) chooses the page a file is shown in. A script or a template that changes on disk (a `git checkout`, another tool) is noticed at the next request, and the pages of a
+template that is saved are asked again a few seconds later; the details are in [docs/js-lsp-proxy.md](docs/js-lsp-proxy.md).
 
 ## MCP: LSP for Codex
 

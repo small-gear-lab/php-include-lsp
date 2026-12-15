@@ -9,9 +9,10 @@
 //! files of `--preload`.
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeSet, HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
+	time::{Duration, Instant, SystemTime},
 };
 
 use js_tags::inline_scripts;
@@ -20,12 +21,19 @@ use serde_json::{Value, json};
 
 use crate::{
 	mirror::{Mirror, is_template},
+	sync,
 	vdoc::virtual_text,
 };
 
 /// The commands the client can run with `workspace/executeCommand`.
 /// The ids of the requests that the proxy makes itself (the answers of the client are not for the server).
 const OWN_ID: &str = "js-lsp-proxy-";
+
+/// How often the files of the projects that the client has not open are compared with the disk (at most, and only when a request comes).
+const DISK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// How long after a template changed the pages are asked again: the daemon looks at the disk every few seconds (`PHP_INCLUDE_LSP_POLL`),
+/// so an earlier answer would be that of the template as it was.
+const PAGES_SETTLE: Duration = Duration::from_secs(4);
 
 pub const SET_PAGE: &str = "js-lsp-proxy.setPage";
 pub const PAGES: &str = "js-lsp-proxy.pages";
@@ -93,6 +101,13 @@ pub struct Proxy {
 	/// the requests for diagnostics that have not been answered: the id (as text) and the project
 	pulls: HashMap<String, usize>,
 	refreshes: u64,
+	/// the modification time and the size of a file as it was when the server was told its text from the disk
+	disk: HashMap<String, (SystemTime, u64)>,
+	last_check: Option<Instant>,
+	/// a template changed (on disk, or saved) at this time: its page may have other scripts now
+	pages_dirty: Option<Instant>,
+	pub disk_interval: Duration,
+	pub settle: Duration,
 }
 
 const TSCONFIG: &str = r#"{ "compilerOptions": { "allowJs": true, "checkJs": true, "noEmit": true, "target": "es2015" }, "include": ["**/*.js"] }
@@ -141,6 +156,11 @@ impl Proxy {
 			provisional: None,
 			pulls: HashMap::new(),
 			refreshes: 0,
+			disk: HashMap::new(),
+			last_check: None,
+			pages_dirty: None,
+			disk_interval: DISK_CHECK_INTERVAL,
+			settle: PAGES_SETTLE,
 		}
 	}
 
@@ -183,6 +203,7 @@ impl Proxy {
 			return;
 		};
 		self.projects[project].files.insert(rel.to_owned());
+		self.note_disk(rel);
 		self.versions.insert(uri.clone(), 1);
 		out.to_server.push(
 			json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
@@ -203,6 +224,129 @@ impl Proxy {
 				"contentChanges": [{"text": Self::shown_text(rel, &text)}],
 			}}),
 		);
+	}
+
+	/// Remember what the disk has of a file the client does not have open (or forget it when the client has it).
+	fn note_disk(&mut self, rel: &str) {
+		let stat = if self.buffers.contains_key(rel) {
+			None
+		} else {
+			self.stat(rel)
+		};
+		match stat {
+			Some(stat) => self.disk.insert(rel.to_owned(), stat),
+			None => self.disk.remove(rel),
+		};
+	}
+
+	fn stat(&self, rel: &str) -> Option<(SystemTime, u64)> {
+		let meta = fs::metadata(self.mirror.as_ref()?.repo.join(rel)).ok()?;
+		Some((meta.modified().ok()?, meta.len()))
+	}
+
+	fn close_in_project(&mut self, project: usize, rel: &str, out: &mut Out) {
+		let Some(uri) = self.mirror_uri(project, rel) else {
+			return;
+		};
+		self.projects[project].files.remove(rel);
+		self.versions.remove(&uri);
+		out.to_server.push(json!({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}}));
+	}
+
+	/// Tell the server about the files that changed on disk: those of the projects that the client does not have open (what the
+	/// client has open is what its changes say). A file that is gone is closed. At most once in `disk_interval`, unless `force`.
+	/// A template that changed makes the pages be asked again (after `settle`).
+	fn check_disk(&mut self, force: bool, out: &mut Out) {
+		let due = self
+			.last_check
+			.is_none_or(|t| t.elapsed() >= self.disk_interval);
+		if force || due {
+			self.last_check = Some(Instant::now());
+			let files: BTreeSet<String> = self
+				.projects
+				.iter()
+				.flat_map(|p| p.files.iter().cloned())
+				.filter(|rel| !self.buffers.contains_key(rel))
+				.collect();
+			for rel in files {
+				let now = self.stat(&rel);
+				if self.disk.get(&rel) == now.as_ref() {
+					continue;
+				}
+				let known = self.disk.contains_key(&rel);
+				if let Some(stat) = now {
+					self.disk.insert(rel.clone(), stat);
+					if known {
+						self.send_changes(&rel, out);
+					}
+				} else {
+					self.disk.remove(&rel);
+					for n in 0..self.projects.len() {
+						if self.projects[n].files.contains(&rel) {
+							self.close_in_project(n, &rel, out);
+						}
+					}
+				}
+				if known && is_template(Path::new(&rel)) {
+					self.pages_dirty = Some(Instant::now());
+				}
+			}
+		}
+		if self.pages_dirty.is_some_and(|t| t.elapsed() >= self.settle) {
+			self.pages_dirty = None;
+			self.repage(out);
+		}
+	}
+
+	/// The pages are asked again: a script a template loads now is opened in the project of the page, and a script it loads no more
+	/// is closed (unless the client has it open there). The client is asked to ask for the diagnostics again.
+	fn repage(&mut self, out: &mut Out) {
+		let entries: Vec<(usize, String)> = self
+			.projects
+			.iter()
+			.enumerate()
+			.filter(|(_, p)| !p.entry.is_empty())
+			.map(|(n, p)| (n, p.entry.clone()))
+			.collect();
+		let mut changed = false;
+		for (n, entry) in entries {
+			let Some(page) = self.pages.as_mut().and_then(|pages| pages.page_of(&entry)) else {
+				continue;
+			};
+			let wanted: HashSet<&String> = page.scripts.iter().chain(&page.templates).collect();
+			for rel in &wanted {
+				if !self.projects[n].files.contains(*rel) {
+					self.open_in_project(n, rel, out);
+					changed = true;
+				}
+			}
+			let gone: Vec<String> = self.projects[n]
+				.files
+				.iter()
+				.filter(|f| {
+					let kept = self.buffers.contains_key(*f) && self.active.get(*f) == Some(&n);
+					!wanted.contains(f) && !kept
+				})
+				.cloned()
+				.collect();
+			for rel in gone {
+				self.close_in_project(n, &rel, out);
+				changed = true;
+			}
+		}
+		if changed {
+			self.refresh_active(out);
+			self.ask_for_diagnostics_again(out);
+		}
+	}
+
+	fn ask_for_diagnostics_again(&mut self, out: &mut Out) {
+		self.refreshes += 1;
+		out.to_client.push(json!({
+			"jsonrpc": "2.0",
+			"id": format!("{OWN_ID}{}", self.refreshes),
+			"method": "workspace/diagnostic/refresh",
+		}));
 	}
 
 	fn new_project(&mut self, dir: PathBuf, entry: &str) -> usize {
@@ -406,12 +550,7 @@ impl Proxy {
 		}
 		// the page of a file may be another one now that the whole include graph is known
 		self.refresh_active(&mut out);
-		self.refreshes += 1;
-		out.to_client.push(json!({
-			"jsonrpc": "2.0",
-			"id": format!("{OWN_ID}{}", self.refreshes),
-			"method": "workspace/diagnostic/refresh",
-		}));
+		self.ask_for_diagnostics_again(&mut out);
 		out
 	}
 
@@ -442,9 +581,11 @@ impl Proxy {
 				self.preload(&mut out);
 			}
 			// the client's view of the workspace and of the settings does not apply to the mirror
-			"workspace/didChangeWorkspaceFolders"
-			| "workspace/didChangeConfiguration"
-			| "textDocument/didSave" => {}
+			"workspace/didChangeWorkspaceFolders" | "workspace/didChangeConfiguration" => {}
+			// the client says some files changed on disk: look at all of them now
+			"workspace/didChangeWatchedFiles" => self.check_disk(true, &mut out),
+			// what is saved is what the daemon reads: a template that is saved may load other scripts now
+			"textDocument/didSave" => self.did_save(&message, &mut out),
 			"workspace/executeCommand" => self.execute_command(&message, &mut out),
 			"textDocument/didOpen" => {
 				let doc = &message["params"]["textDocument"];
@@ -461,24 +602,7 @@ impl Proxy {
 					out.to_server.push(message);
 				}
 			}
-			"textDocument/didChange" => {
-				let uri = text_document_uri(&message["params"])
-					.unwrap_or("")
-					.to_owned();
-				// the server is told the text is synchronized in full (see `from_server`): the last change is the whole text
-				let text = message["params"]["contentChanges"]
-					.as_array()
-					.and_then(|changes| changes.last())
-					.and_then(|change| change["text"].as_str())
-					.map(str::to_owned);
-				match (self.rel_of(&uri), text) {
-					(Some(rel), Some(text)) => {
-						self.buffers.insert(rel.clone(), text);
-						self.send_changes(&rel, &mut out);
-					}
-					_ => out.to_server.push(message),
-				}
-			}
+			"textDocument/didChange" => self.did_change(message, &mut out),
 			"textDocument/didClose" => {
 				let uri = text_document_uri(&message["params"])
 					.unwrap_or("")
@@ -487,12 +611,14 @@ impl Proxy {
 					// the files of the pages go on as they are on disk
 					self.buffers.remove(&rel);
 					self.active.remove(&rel);
+					self.note_disk(&rel);
 					self.send_changes(&rel, &mut out);
 				} else {
 					out.to_server.push(message);
 				}
 			}
 			_ => {
+				self.check_disk(false, &mut out);
 				if let Some(uri) = text_document_uri(&message["params"]).map(str::to_owned)
 					&& let Some(rel) = self.rel_of(&uri)
 					&& let Some(n) = self.project_for(&rel, &mut out)
@@ -511,6 +637,39 @@ impl Proxy {
 			}
 		}
 		out
+	}
+
+	/// What is saved is what the daemon reads: a template that is saved may load other scripts now.
+	fn did_save(&mut self, message: &Value, out: &mut Out) {
+		if let Some(rel) = text_document_uri(&message["params"]).and_then(|u| self.rel_of(u))
+			&& is_template(Path::new(&rel))
+		{
+			self.pages_dirty = Some(Instant::now());
+		}
+		self.check_disk(false, out);
+	}
+
+	/// The client sends ranges (see `from_server`): they are applied to the text it has open, in order.
+	fn did_change(&mut self, message: Value, out: &mut Out) {
+		let uri = text_document_uri(&message["params"])
+			.unwrap_or("")
+			.to_owned();
+		let rel = self.rel_of(&uri);
+		let Some((rel, buffer)) = rel
+			.as_ref()
+			.and_then(|rel| self.buffers.get_mut(rel).map(|b| (rel.clone(), b)))
+		else {
+			out.to_server.push(message);
+			return;
+		};
+		for change in message["params"]["contentChanges"]
+			.as_array()
+			.into_iter()
+			.flatten()
+		{
+			sync::apply(buffer, change);
+		}
+		self.send_changes(&rel, out);
 	}
 
 	/// Tell the server the current text of a file in every project that has it.
@@ -587,8 +746,8 @@ impl Proxy {
 			&& message.get("result").is_some()
 		{
 			let capabilities = &mut message["result"]["capabilities"];
-			// the client sends the whole text with every change: the virtual document is made from the whole text
-			capabilities["textDocumentSync"] = json!({"openClose": true, "change": 1});
+			// the client sends ranges: the proxy keeps the text and makes the virtual document from the whole text
+			capabilities["textDocumentSync"] = json!({"openClose": true, "change": 2, "save": {}});
 			capabilities["executeCommandProvider"] = json!({"commands": [SET_PAGE, PAGES]});
 		}
 		out.to_client.push(message);
@@ -803,7 +962,7 @@ mod tests {
 		let capabilities = &back.to_client[0]["result"]["capabilities"];
 		assert_eq!(
 			capabilities["textDocumentSync"],
-			json!({"openClose": true, "change": 1})
+			json!({"openClose": true, "change": 2, "save": {}})
 		);
 		assert_eq!(
 			capabilities["executeCommandProvider"]["commands"],
@@ -882,6 +1041,169 @@ mod tests {
 		let out = proxy.from_client(json!({"jsonrpc": "2.0", "id": 11, "method": "workspace/executeCommand", "params": {"command": PAGES, "arguments": [path_to_uri(&repo.join("js/a.js"))]}}));
 		assert_eq!(out.to_client[0]["result"]["entries"], json!(["a.php"]));
 		assert_eq!(out.to_client[0]["result"]["chosen"], "b.php");
+	}
+
+	fn did_open(repo: &Path, rel: &str, text: &str) -> Value {
+		json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&repo.join(rel)), "languageId": "php", "version": 1, "text": text}}})
+	}
+
+	fn sent<'a>(out: &'a Out, method: &str) -> Vec<(&'a str, &'a Value)> {
+		out
+			.to_server
+			.iter()
+			.filter(|m| m["method"] == method)
+			.map(|m| {
+				(
+					m["params"]["textDocument"]["uri"].as_str().unwrap_or(""),
+					&m["params"],
+				)
+			})
+			.collect()
+	}
+
+	fn nothing_sent(out: &Out, method: &str) {
+		let found = sent(out, method);
+		assert!(found.is_empty(), "{found:?}");
+	}
+
+	#[test]
+	fn a_range_of_the_client_is_applied_and_the_whole_virtual_document_is_sent() {
+		let (mut proxy, repo) = paged("incremental");
+		let text = "<p>x</p>\n<script>\nfoo();\n</script>\n";
+		proxy.from_client(did_open(&repo, "tpl/a.tpl", text));
+		let change = |range: Value, text: &str| {
+			json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+				"textDocument": {"uri": path_to_uri(&repo.join("tpl/a.tpl")), "version": 2},
+				"contentChanges": [{"range": range, "text": text}]}})
+		};
+		let out = proxy.from_client(change(
+			json!({"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}}),
+			"bar",
+		));
+		let sent = sent(&out, "textDocument/didChange");
+		assert!(sent[0].0.ends_with("/tpl/a.tpl.js"), "{sent:?}");
+		assert!(
+			sent[0].1["contentChanges"][0]["text"]
+				.as_str()
+				.unwrap()
+				.contains("bar();")
+		);
+		// the next range is relative to the text the first one made
+		let out = proxy.from_client(change(
+			json!({"start": {"line": 2, "character": 3}, "end": {"line": 2, "character": 5}}),
+			"(1)",
+		));
+		let sent = sent_changes(&out);
+		assert!(sent.contains("bar(1);"), "{sent}");
+	}
+
+	fn sent_changes(out: &Out) -> String {
+		out
+			.to_server
+			.iter()
+			.filter(|m| m["method"] == "textDocument/didChange")
+			.filter_map(|m| m["params"]["contentChanges"][0]["text"].as_str())
+			.collect()
+	}
+
+	#[test]
+	fn a_file_that_changed_on_disk_is_sent_to_the_server_once() {
+		let (mut proxy, repo) = paged("disk");
+		proxy.disk_interval = Duration::ZERO;
+		proxy.from_client(did_open(
+			&repo,
+			"tpl/a.tpl",
+			"<script>\nchart();\n</script>\n",
+		));
+		// nothing changed: nothing is sent
+		let out = proxy.from_client(definition_request(2, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didChange");
+		fs::write(repo.join("js/a.js"), "function chart() { return 1; }\n").unwrap();
+		let out = proxy.from_client(definition_request(3, "tpl/a.tpl", &repo));
+		let changed = sent(&out, "textDocument/didChange");
+		assert!(changed[0].0.ends_with("/js/a.js"), "{changed:?}");
+		assert_eq!(
+			changed[0].1["contentChanges"][0]["text"],
+			"function chart() { return 1; }\n"
+		);
+		let out = proxy.from_client(definition_request(4, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didChange");
+	}
+
+	#[test]
+	fn the_files_the_client_has_open_are_not_read_from_the_disk() {
+		let (mut proxy, repo) = paged("disk-open");
+		proxy.disk_interval = Duration::ZERO;
+		proxy.from_client(did_open(
+			&repo,
+			"tpl/a.tpl",
+			"<script>\nchart();\n</script>\n",
+		));
+		fs::write(repo.join("tpl/a.tpl"), "<script>\nother();\n</script>\n").unwrap();
+		let out = proxy.from_client(definition_request(2, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didChange");
+	}
+
+	#[test]
+	fn a_file_that_is_gone_is_closed_and_the_client_can_ask_for_the_check() {
+		let (mut proxy, repo) = paged("disk-gone");
+		// the interval is long: only what the client tells (the watched files) makes the check
+		proxy.disk_interval = Duration::from_secs(3600);
+		proxy.from_client(did_open(
+			&repo,
+			"tpl/a.tpl",
+			"<script>\nchart();\n</script>\n",
+		));
+		proxy.from_client(definition_request(2, "tpl/a.tpl", &repo));
+		fs::remove_file(repo.join("js/a.js")).unwrap();
+		let out = proxy.from_client(definition_request(3, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didClose");
+		let out = proxy.from_client(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": []}}));
+		let closed = sent(&out, "textDocument/didClose");
+		assert!(closed[0].0.ends_with("/js/a.js"), "{closed:?}");
+	}
+
+	#[test]
+	fn a_saved_template_makes_the_page_be_asked_again() {
+		let (mut proxy, repo, control) = paged_with_control("repage");
+		proxy.disk_interval = Duration::ZERO;
+		proxy.settle = Duration::from_secs(3600);
+		proxy.from_client(did_open(
+			&repo,
+			"tpl/a.tpl",
+			"<script>\nchart();\n</script>\n",
+		));
+		// the template now loads another script (the daemon has read the saved file)
+		control.pages.lock().unwrap()[0] = page("a.php", &["js/a.js", "js/b.js"], &["tpl/a.tpl"]);
+		let save = json!({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": path_to_uri(&repo.join("tpl/a.tpl"))}}});
+		proxy.from_client(save);
+		// not before the daemon has had the time to read it
+		let out = proxy.from_client(definition_request(2, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didOpen");
+		proxy.settle = Duration::ZERO;
+		let out = proxy.from_client(definition_request(3, "tpl/a.tpl", &repo));
+		let opened = sent(&out, "textDocument/didOpen");
+		assert!(
+			opened.iter().any(|(u, _)| u.ends_with("/js/b.js")),
+			"{opened:?}"
+		);
+		assert!(
+			out
+				.to_client
+				.iter()
+				.any(|m| m["method"] == "workspace/diagnostic/refresh")
+		);
+		// and a script it does not load any more is closed
+		control.pages.lock().unwrap()[0] = page("a.php", &["js/b.js"], &["tpl/a.tpl"]);
+		proxy.settle = Duration::from_secs(3600);
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": path_to_uri(&repo.join("tpl/a.tpl"))}}}));
+		proxy.settle = Duration::ZERO;
+		let out = proxy.from_client(definition_request(4, "tpl/a.tpl", &repo));
+		let closed = sent(&out, "textDocument/didClose");
+		assert!(
+			closed.iter().any(|(u, _)| u.ends_with("/js/a.js")),
+			"{closed:?}"
+		);
 	}
 
 	#[test]

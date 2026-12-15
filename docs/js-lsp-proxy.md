@@ -56,13 +56,15 @@ that has one. The proxy tells the server that its workspace is the **mirror**. T
 | client | `initialize` | the repository root is remembered, the server is told the mirror as its workspace and that the client can pull diagnostics |
 | client | `initialized` | passed on; then the files of `--preload` are opened in the mirror |
 | client | `workspace/executeCommand` | `js-lsp-proxy.setPage` and `js-lsp-proxy.pages` (below) are answered by the proxy |
-| client | `didOpen` / `didChange` / `didClose` | the document is shown as its virtual document (a script as it is) in every project that has the file; a change is sent as the whole text |
-| client | `didSave`, `didChangeWorkspaceFolders`, `didChangeConfiguration` | dropped: they say nothing about the mirror |
+| client | `didOpen` / `didChange` / `didClose` | the document is shown as its virtual document (a script as it is) in every project that has the file. The proxy keeps the text the client has open and applies the ranges of a change to it (`sync.rs`; UTF-16 columns, `\n` / `\r\n` / `\r`); the server is sent the whole virtual document |
+| client | `didSave` | a template that is saved makes the pages be asked again (below); nothing is sent to the server |
+| client | `workspace/didChangeWatchedFiles` | the files of the projects are compared with the disk now (below) |
+| client | `didChangeWorkspaceFolders`, `didChangeConfiguration` | dropped: they say nothing about the mirror |
 | client | any request with `textDocument.uri` | the file is shown in the project of its page (opened there with the whole page if it is not yet); the uri is the project's, the position is the same |
 | server | requests (`workspace/configuration`, ...) | answered by the proxy |
 | server | `publishDiagnostics` | only for the documents the client opened, and only from the project they are shown in |
 | server | everything else | the mirror paths are written back |
-| server | the answer to `initialize` | `textDocumentSync` is `{openClose: true, change: Full}`, because the virtual document is made from the whole text; `executeCommandProvider` lists the two commands |
+| server | the answer to `initialize` | `textDocumentSync` is `{openClose: true, change: Incremental, save}`, because the proxy keeps the whole text and makes the virtual document from it; `executeCommandProvider` lists the two commands |
 
 ## Pages
 
@@ -114,11 +116,23 @@ Limits of the pages:
 - an include with a variable is not followed (it is counted in `PageSet::fuzzy_skipped`);
 - `workspace/symbol` is asked of the server as a whole, so it lists the symbols of every project that is open.
 
+## What changes on disk and in a page
+
+- **A file the client has not open** (the scripts of a page, the templates of its other files) is read from the disk when it is opened in the
+  mirror, with its modification time and size. When a request comes, and at most every 500 ms, the proxy compares them with the disk and
+  sends a `didChange` for what changed (a file that is gone is closed). It needs no file watcher of the client; `workspace/didChangeWatchedFiles`
+  makes the proxy compare at once. A file the client has open is what its changes say: the disk is not read for it.
+- **The scripts a page loads** are in the include graph of the daemon, which reads the disk every few seconds (`PHP_INCLUDE_LSP_POLL`).
+  A template that is saved, or that changed on disk, makes the proxy ask for the pages again **4 seconds later** (on the next request after
+  that): a script that the template loads now is opened in the project of its page, one it does not load any more is closed (unless the client
+  has it open there), and the client is asked to ask for the diagnostics again (`workspace/diagnostic/refresh`). A page that is made again
+  because a template of another page changed is not looked for: only the pages that have the template as a file.
+
 ## Not done yet
 
 - scripts that are written by a PHP string (`$tags[] = '<script>...'`) are not part of the virtual document,
-- incremental text synchronization (the client is asked to send the whole text),
-- the server is not told that a script it has open changed on disk (only what the client sends),
+- the server is sent the whole virtual document at every change (it is made from the whole text; a script could be sent as ranges),
+- a template that the client has open and that changed on disk is not read again (the client's text is the truth until it closes it),
 - the includes in the branches of an `if` are not told apart.
 
 ## Run and test
