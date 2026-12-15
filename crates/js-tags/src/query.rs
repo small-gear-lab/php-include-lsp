@@ -265,13 +265,19 @@ pub fn find_tags(store: &Store, index: &Index, find: &Find) -> Value {
 			in_file += 1;
 			if matches.len() < find.limit {
 				let pages = reach.reach(rel);
+				// `reach` lists ten pages; a match lists up to `MAX_PAGES`, which is all of them for most tags
+				let entries: Vec<String> = if pages.pages > pages.entries.len() {
+					reach.entries(rel).into_iter().take(MAX_PAGES).collect()
+				} else {
+					pages.entries.clone()
+				};
 				matches.push(json!({
 					"file": rel, "line": record.line, "route": record.route, "site_scope": record.site_scope,
 					"class": record.class, "class_reason": record.class_reason, "target_status": record.target_status,
 					"matched": seen.iter().take(4).map(|(f, v)| json!({"field": f, "value": v})).collect::<Vec<_>>(),
 					"search_keys": record.inline.as_ref().map(crate::Inline::search_keys).or_else(|| record.src.as_ref().map(|s| s.search_keys.clone())),
 					"inline_bytes": record.inline.as_ref().map(|i| i.bytes),
-					"reach": {"pages": pages.pages, "fuzzy_pages": pages.fuzzy_pages, "entries": pages.entries},
+					"reach": {"pages": pages.pages, "fuzzy_pages": pages.fuzzy_pages, "entries": entries},
 				}));
 			}
 		}

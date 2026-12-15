@@ -490,19 +490,32 @@ fn found_text(result: &Value) -> String {
 			matched.join(", ")
 		));
 		let pages = m["reach"]["pages"].as_u64().unwrap_or(0);
+		let fuzzy = m["reach"]["fuzzy_pages"].as_u64().unwrap_or(0);
 		if pages > 0 {
+			// few matches: every page that is listed; many: the first ones
+			let shown = if count <= 10 { usize::MAX } else { 3 };
 			let entries: Vec<&str> = m["reach"]["entries"]
 				.as_array()
 				.into_iter()
 				.flatten()
 				.filter_map(Value::as_str)
-				.take(3)
+				.take(shown)
 				.collect();
+			let more = if (entries.len() as u64) < pages {
+				", ..."
+			} else {
+				""
+			};
 			out.push(format!(
-				"      on {pages} page(s): {}{}",
-				entries.join(", "),
-				if pages > 3 { ", ..." } else { "" }
+				"      on {pages} page(s): {}{more}",
+				entries.join(", ")
 			));
+		} else if fuzzy > 0 {
+			out.push(format!(
+				"      no page includes it exactly; {fuzzy} page(s) through includes with variables"
+			));
+		} else {
+			out.push("      nothing includes it: it is its own page".to_owned());
 		}
 	}
 	if result["truncated"].as_bool().unwrap_or(false) {
