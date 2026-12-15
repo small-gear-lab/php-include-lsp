@@ -507,6 +507,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "js-tags"
+version = "0.1.0"
+dependencies = [
+ "include-resolver",
+ "serde_json",
+ "tree-sitter",
+ "tree-sitter-php",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

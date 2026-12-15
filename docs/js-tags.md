@@ -1,0 +1,184 @@
+# JS tag index (design)
+
+Finds every `<script>` / `<link>` / inline script in a legacy PHP repository, resolves where it loads from, and classifies it.
+The tool reports **static facts of the current tree only**. It never reads git history: "when was it added" is answered by
+running `git log -S'<search key>'` on the output (see "Using it with git").
+
+## Record (one JSON object per tag site, JSON Lines)
+
+```json
+{
+  "id": "tpl/tpl/header.tpl:253#0",
+  "site": {"file": "tpl/tpl/header.tpl", "line": 253, "col": 4},
+  "site_scope": "product",
+  "route": "tpl_script_tag",
+  "route_note": null,
+  "kind": "script",
+  "src": {
+    "raw": "<?php echo $_root['url'] ?>js/script.js",
+    "resolved": "https://www.mansion-review.jp/js/script.js",
+    "local_path": "js/script.js",
+    "host": "www.mansion-review.jp",
+    "search_keys": ["js/script.js"],
+    "confidence": "exact"
+  },
+  "class": "in-house",
+  "class_reason": "local_path_exists",
+  "target_status": "exists",
+  "attrs": {"type": "text/javascript", "async": false, "defer": false},
+  "inline": null,
+  "emitted_by": {"file": "tpl/tpl/header.tpl", "line": 253},
+  "reach": {"pages": 312, "entries": ["mansion/id/index.php"]}
+}
+```
+
+One record per `site` (the place the tag is written). A tag in a shared header that appears on hundreds of pages is **one**
+record; the number of pages goes to `reach`. Per-page expansion belongs to `page_scripts`, not to this index.
+
+### `site_scope` (where the tag is written)
+
+| value | meaning |
+|---|---|
+| `product` | the file is part of the product |
+| `sample` | the file is under a directory of `jsSamplePaths`: designer samples and templates the product does not use |
+
+It is a separate axis from `class`: a third-party tag inside a sample is still `third-party`, and `sample` tells you it does not run.
+Filter on it first (`site_scope == "product"`), then look at `class`.
+
+### `route` (how the tag gets into the page)
+
+The values are meant to be read as they are. The MCP tool description and the JSON Schema `enum` carry the same text.
+
+| value | meaning |
+|---|---|
+| `header_js_array` | pushed onto `$_header['js'][]` (or `= array(...)`), printed by a shared header template's `foreach` |
+| `tpl_script_tag` | written directly in a `.tpl` / `.php` as `<script src=...>` |
+| `helper_returns_tag` | a function or method returns the tag string (`getJavaScriptTag()`, `fGetHighchartsScriptTags()`) |
+| `document_write` | `document.write('<script src=...>')` inside JavaScript |
+| `dom_create_element` | `document.createElement('script')` |
+| `inline_script` | `<script>` without `src` |
+| `event_attr` | `on*=` attributes and `href="javascript:..."` |
+| `dynamic_js_file` | the JS file is itself PHP/tpl (`x.js.php`, `x.js.tpl`) |
+
+New values may be added; consumers must tolerate unknown ones. `route_note` is a short free-text hint for such cases.
+For `header_js_array`, `site` is where the tag is pushed and `emitted_by` is the template line that prints the array.
+For every other route they are the same place.
+
+External URLs are not a route: they are `src.host` plus `class`.
+
+### `src`
+
+| field | meaning |
+|---|---|
+| `raw` | the source text of the URL expression, as written |
+| `resolved` | URL with constants and known variables substituted; `null` when it cannot be resolved |
+| `local_path` | repository-relative path when the target is a file in the repository; otherwise `null` |
+| `host` | host of `resolved`, or `null` |
+| `search_keys` | fixed substrings that can be given to `git log -S` / `rg`; variable parts are left out (`["/highcharts.js"]`, not `"/highcharts/{$v}/highcharts.js"`). Empty when nothing fixed is left |
+| `confidence` | `exact` (static), `candidate` (same file name, other path), `fuzzy` (variable parts, pattern match) |
+
+`confidence: fuzzy` together with empty `search_keys` means: check by hand.
+
+### `class` (who wrote it)
+
+| value | meaning |
+|---|---|
+| `in-house` | inline scripts, and files under the repository's own paths |
+| `library` | JS libraries (jQuery, Prototype, Highcharts, colorbox, bxslider, ...) |
+| `third-party` | external tags: advertising, measurement, affiliate, tag managers |
+| `unknown` | no rule matched; fix it by adding a rule |
+
+`class_reason` is the name of the rule that decided (`inline`, `local_path_exists`, or a rule name from the mapping file).
+Rules are evaluated top to bottom and the first match wins.
+
+### `target_status` (does the file the tag loads exist)
+
+| value | meaning |
+|---|---|
+| `exists` | the file is in the repository (also when found as `x.php` for a missing `x.js`, see `route_note`) |
+| `missing` | the URL is of this site and fully known, but no such file is in the repository: a dead reference |
+| `external` | the file is on another host; not checked |
+| `partial` | the URL has several candidate values (`jsVars` arrays) and only some of the files exist; see `src.candidates` |
+| `unresolved` | the URL has an unknown variable or the helper's result is not visible, so it cannot be told |
+| `inline` | no file |
+
+It is separate from `class`: a `library` rule can match a path whose file is gone. `class: unknown` with `target_status != missing`
+is the set that needs a rule.
+
+### `inline`
+
+`null` for external references. For `inline_script`: `{"bytes": 812, "has_php": true, "php_exprs": ["json_encode($x)"]}`.
+The body itself is not part of the record: position and size only. (First version: count and position; the body is parsed in a later phase.)
+
+### `reach`
+
+Number of entry points (pages) from which `emitted_by.file` is reachable through includes, and some of them.
+`entries` may be omitted when the list is long; `pages` is always present.
+
+## Settings (mapping file)
+
+Added to the existing `.intelephense-inject.json`:
+
+```json
+{
+  "jsWebRoot": "var/www/html/rmansion_nuko/",
+  "jsOwnHosts": ["www.mansion-review.jp"],
+  "jsSamplePaths": ["var/www/html/rmansion_nuko/_sample_for_designer/"],
+  "jsVars": { "$_root['url']": "/", "$_root['pru']": "/" },
+  "scopes": [ { "path": "var/www/html/rmansion_nuko/admin/", "jsVars": { "$_root['url']": "/admin/" } } ],
+  "jsClasses": [
+    { "name": "highcharts-cdn",   "class": "library",     "host": "code.highcharts.com" },
+    { "name": "highcharts-local", "class": "library",     "path": "js/highcharts/" },
+    { "name": "yahoo-ad",         "class": "third-party", "host": "yahoo.co.jp" }
+  ]
+}
+```
+
+- `jsWebRoot`: the repository-relative directory that the URL `/` maps to. Needed to find the local file of a tag.
+- `jsOwnHosts`: absolute URLs of these hosts (and their subdomains) are the site's own and are resolved to local files.
+- `jsVars`: the value a PHP variable holds (`$_root['url']`). A value may be an array of candidates (`"$_g_autocomplete_version": ["1.4.11", "1.1.3"]`):
+  every combination is tried (up to 32), each result is in `src.candidates`, and `target_status` is `exists` / `missing` when all agree, `partial` otherwise.
+  `confidence` is `candidate`, and `search_keys` are still taken from the form with the variable as `*`, because history may hold other values. `$_root[url]`, `$_root["url"]` and `{$_root['url']}` are the same key.
+  `scopes[].jsVars` overrides it below that path (the longest path wins), as `constants` do. A variable that is not listed becomes `*`
+  in `resolved`, the record is `fuzzy`, and `search_keys` hold the fixed parts only.
+- `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
+  `site_scope: "sample"`.
+- `jsClasses`: rules with `name`, `class`, and `host` and/or `path`. The first rule whose fields all match decides.
+  `host` matches the host or a subdomain of it. `path` is a prefix of the path **relative to the web root** (`js/highcharts/`),
+  not of the repository path. A rule with neither is ignored.
+
+Without a rule: an inline script is `in-house` (`inline`), a tag whose file exists in the repository is `in-house`
+(`local_path_exists`), a tag of this site whose file does not exist is `unknown` (`local_file_not_found`: a dead reference),
+and any other is `unknown` (`no_rule`).
+
+A missing `x.js` is looked up as `x.js.php`, `x.php`, `x.js.tpl` (a RewriteRule may serve it). If one exists it becomes `local_path`,
+the record is `candidate`, and `route_note` says so.
+
+## Status of the first version
+
+Done: `header_js_array`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
+`document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above.
+
+Not yet:
+- `reach` and `emitted_by` are always `null` (they need the include index).
+- `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
+- tags that PHP `echo`es as a string outside `$_header['js']`, and `$_header['style']` pushes.
+- the body of an inline script is not parsed (position and size only).
+
+Run: `js-tags-scan --root <repository>` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`).
+
+## Using it with git
+
+The tool does not know history. To answer "since when":
+
+1. take `search_keys` of a record,
+2. run `git log -S'<key>' --reverse -- <site.file>` (and without `--` for moved or duplicated trees),
+3. join the result with the record by `id`.
+
+Tags with empty `search_keys` are listed as "needs manual check".
+
+## Out of scope (for now)
+
+- git history, purpose of a tag (a human decides; the tool only gives the evidence).
+- parsing inline script bodies and symbol tracking (next phase, built on this index).
+- external JS contents.

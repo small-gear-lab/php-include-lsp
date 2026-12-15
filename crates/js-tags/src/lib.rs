@@ -1,0 +1,423 @@
+//! The script tags of a PHP repository: where each is written, where it loads from, who wrote it (see `docs/js-tags.md`).
+//!
+//! The index holds static facts of the current tree only. It knows nothing about git history.
+
+mod config;
+mod resolve;
+mod tag;
+mod template;
+
+use std::{fs, ops::Range, path::Path};
+
+use serde_json::{Value, json};
+use tree_sitter::{Language, Node, Parser};
+
+pub use config::{Config, Rule};
+use resolve::{Src, classify, resolve};
+use tag::{Hit, Kind, scan_document_write, scan_tags};
+use template::{Template, eval_expr, html_template};
+
+/// `$_root[url]`, `{$_root['url']}`, `$_root["url"]` -> `$_root['url']`
+pub(crate) fn canon(expr: &str) -> String {
+	let e = expr.trim().trim_start_matches('{').trim_end_matches('}');
+	let flat: String = e
+		.chars()
+		.filter(|c| !c.is_whitespace() && *c != '\'' && *c != '"')
+		.collect();
+	flat.replace('[', "['").replace(']', "']")
+}
+
+/// One tag site.
+#[derive(Debug)]
+pub struct Record {
+	pub file: String,
+	pub line: usize,
+	pub col: usize,
+	pub route: &'static str,
+	/// `sample` when the file is under `jsSamplePaths`, otherwise `product`
+	pub site_scope: &'static str,
+	pub route_note: Option<String>,
+	pub kind: &'static str,
+	pub src: Option<Src>,
+	pub class: String,
+	pub class_reason: String,
+	/// whether the file the tag loads exists: `exists`, `missing`, `external`, `unresolved` or `inline`
+	pub target_status: &'static str,
+	pub rel: Option<String>,
+	pub script_type: Option<String>,
+	pub is_async: bool,
+	pub defer: bool,
+	pub inline: Option<Inline>,
+}
+
+#[derive(Debug)]
+pub struct Inline {
+	pub bytes: usize,
+	pub has_php: bool,
+	pub php_exprs: Vec<String>,
+}
+
+impl Record {
+	#[must_use]
+	pub fn to_json(&self, ordinal: usize) -> Value {
+		let src = self.src.as_ref().map(|s| {
+			json!({
+				"raw": s.raw,
+				"resolved": s.resolved,
+				"local_path": s.local_path,
+				"host": s.host,
+				"search_keys": s.search_keys,
+				"confidence": s.confidence,
+				"candidates": if s.candidates.is_empty() { Value::Null } else {
+					Value::Array(s.candidates.iter().map(|c| json!({
+						"resolved": c.resolved, "local_path": c.local_path, "target_status": c.target,
+					})).collect())
+				},
+			})
+		});
+		let mut attrs = json!({
+			"type": self.script_type,
+			"async": self.is_async,
+			"defer": self.defer,
+		});
+		if let Some(rel) = &self.rel {
+			attrs["rel"] = json!(rel);
+		}
+		json!({
+			"id": format!("{}:{}#{}", self.file, self.line, ordinal),
+			"site": {"file": self.file, "line": self.line, "col": self.col},
+			"site_scope": self.site_scope,
+			"route": self.route,
+			"route_note": self.route_note,
+			"kind": self.kind,
+			"src": src,
+			"class": self.class,
+			"class_reason": self.class_reason,
+			"target_status": self.target_status,
+			"attrs": attrs,
+			"inline": self.inline.as_ref().map(|i| json!({
+				"bytes": i.bytes, "has_php": i.has_php, "php_exprs": i.php_exprs,
+			})),
+			"emitted_by": Value::Null,
+			"reach": Value::Null,
+		})
+	}
+}
+
+fn line_starts(src: &str) -> Vec<usize> {
+	std::iter::once(0)
+		.chain(src.match_indices('\n').map(|(i, _)| i + 1))
+		.collect()
+}
+
+fn line_col(starts: &[usize], off: usize) -> (usize, usize) {
+	let line = starts.partition_point(|&s| s <= off);
+	(line, off - starts[line - 1] + 1)
+}
+
+/// How a template maps its offsets to a place in the file.
+enum Place<'a> {
+	/// the template is made of the file's own text (`html_template`): lines from the source offsets
+	Source(&'a [usize]),
+	/// the template is made from one PHP expression starting at (line, col): lines from the newlines before the offset
+	Expr(usize, usize),
+}
+
+struct Ctx<'a> {
+	cfg: &'a Config,
+	file: &'a str,
+	vars: std::collections::HashMap<String, Vec<String>>,
+}
+
+fn is_resource_link(hit: &Hit) -> bool {
+	hit.attr("rel").is_some_and(|rel| {
+		rel.split_whitespace().any(|r| {
+			matches!(
+				r.to_ascii_lowercase().as_str(),
+				"stylesheet" | "preload" | "modulepreload" | "prefetch"
+			)
+		})
+	})
+}
+
+fn inline_of(tpl: &Template, body: &Range<usize>) -> Inline {
+	let text = &tpl.text[body.clone()];
+	let mut exprs: Vec<String> = Vec::new();
+	let mut chars = text.chars();
+	while let Some(c) = chars.next() {
+		if c == template::OPEN {
+			let index: String = chars
+				.by_ref()
+				.take_while(|&d| d != template::CLOSE)
+				.collect();
+			if let Some(expr) = index.parse::<usize>().ok().and_then(|i| tpl.vars.get(i))
+				&& !exprs.contains(expr)
+				&& exprs.len() < 8
+			{
+				exprs.push(expr.clone());
+			}
+		}
+	}
+	Inline {
+		bytes: text.len(),
+		has_php: text.contains(template::OPEN),
+		php_exprs: exprs,
+	}
+}
+
+/// The records of the tags found in `tpl`. `route` is the route of a tag that is written as it is.
+fn records_of(
+	ctx: &Ctx,
+	tpl: &Template,
+	place: &Place,
+	route: &'static str,
+	out: &mut Vec<Record>,
+) {
+	let site = |off: usize| match place {
+		Place::Source(starts) => line_col(starts, tpl.source_offset(off)),
+		Place::Expr(line, col) => {
+			let newlines = tpl.text[..off].matches('\n').count();
+			if newlines == 0 {
+				(*line, *col)
+			} else {
+				(line + newlines, 1)
+			}
+		}
+	};
+	let push = |hit: &Hit, route: &'static str, out: &mut Vec<Record>| {
+		let (line, col) = site(hit.start);
+		let mut record = Record {
+			file: ctx.file.to_owned(),
+			line,
+			col,
+			route,
+			site_scope: "product",
+			route_note: None,
+			kind: "script",
+			src: None,
+			class: "in-house".to_owned(),
+			class_reason: "inline".to_owned(),
+			target_status: "inline",
+			rel: None,
+			script_type: hit.attr("type").map(str::to_owned),
+			is_async: hit.has_attr("async"),
+			defer: hit.has_attr("defer"),
+			inline: None,
+		};
+		if hit.kind == Kind::Link {
+			record.kind = "link";
+			record.rel = hit.attr("rel").map(str::to_owned);
+		}
+		let url = if hit.kind == Kind::Link {
+			hit.attr("href")
+		} else {
+			hit.attr("src")
+		};
+		if let Some(url) = url {
+			let src = resolve(url, tpl, ctx.cfg, &ctx.vars, ctx.file);
+			let (class, reason) = classify(&src, ctx.cfg);
+			record.route_note.clone_from(&src.note);
+			record.target_status = src.target;
+			record.src = Some(src);
+			record.class = class;
+			record.class_reason = reason;
+		} else if let Some(body) = &hit.body {
+			record.route = if route == "tpl_script_tag" {
+				"inline_script"
+			} else {
+				route
+			};
+			record.inline = Some(inline_of(tpl, body));
+		}
+		out.push(record);
+	};
+	for hit in scan_tags(&tpl.text) {
+		if hit.kind == Kind::Link && !is_resource_link(&hit) {
+			continue;
+		}
+		push(&hit, route, out);
+		if let Some(body) = &hit.body {
+			for written in scan_document_write(&tpl.text, body) {
+				push(&written, "document_write", out);
+			}
+		}
+	}
+}
+
+fn is_call(kind: &str) -> bool {
+	matches!(
+		kind,
+		"function_call_expression"
+			| "member_call_expression"
+			| "scoped_call_expression"
+			| "nullsafe_member_call_expression"
+	)
+}
+
+fn element_expr(element: Node<'_>) -> Option<Node<'_>> {
+	let last = u32::try_from(element.named_child_count())
+		.ok()?
+		.checked_sub(1)?;
+	element.named_child(last)
+}
+
+/// `$_header['js'][] = ...` and `$_header['js'] = array(...)`: the expressions that are pushed.
+fn pushed_exprs<'t>(assign: Node<'t>, src: &str) -> Vec<Node<'t>> {
+	let Some(left) = assign.child_by_field_name("left") else {
+		return Vec::new();
+	};
+	let left_text: String = src[left.byte_range()]
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.collect();
+	let push = left_text.ends_with("['js'][]") || left_text.ends_with("[\"js\"][]");
+	let whole = left_text.ends_with("['js']") || left_text.ends_with("[\"js\"]");
+	let Some(right) = assign.child_by_field_name("right") else {
+		return Vec::new();
+	};
+	if push {
+		vec![right]
+	} else if whole && right.kind() == "array_creation_expression" {
+		let mut cursor = right.walk();
+		right
+			.named_children(&mut cursor)
+			.filter(|c| c.kind() == "array_element_initializer")
+			.filter_map(element_expr)
+			.collect()
+	} else if whole {
+		vec![right]
+	} else {
+		Vec::new()
+	}
+}
+
+fn call_name<'a>(node: Node, src: &'a str) -> &'a str {
+	["name", "function"]
+		.iter()
+		.find_map(|f| node.child_by_field_name(f))
+		.map_or("", |n| &src[n.byte_range()])
+}
+
+fn scan_header_pushes(ctx: &Ctx, src: &str, out: &mut Vec<Record>) {
+	let mut parser = Parser::new();
+	let language: Language = tree_sitter_php::LANGUAGE_PHP.into();
+	if parser.set_language(&language).is_err() {
+		return;
+	}
+	let Some(tree) = parser.parse(src, None) else {
+		return;
+	};
+	let mut stack = vec![tree.root_node()];
+	while let Some(node) = stack.pop() {
+		if node.kind() == "assignment_expression" {
+			for expr in pushed_exprs(node, src) {
+				let mut tpl = Template::default();
+				eval_expr(expr, src, &mut tpl);
+				if tpl.text.trim().is_empty() {
+					continue; // `$_header['js'][] = '';`
+				}
+				let pos = expr.start_position();
+				let before = out.len();
+				records_of(
+					ctx,
+					&tpl,
+					&Place::Expr(pos.row + 1, pos.column + 1),
+					"header_js_array",
+					out,
+				);
+				if out.len() == before {
+					out.push(unresolved(ctx, expr, src));
+				}
+			}
+		}
+		let mut cursor = node.walk();
+		let mut children: Vec<Node> = node.children(&mut cursor).collect();
+		children.reverse();
+		stack.extend(children);
+	}
+}
+
+/// A push that has no tag in its text: a helper that returns the tag, or an expression that cannot be read.
+fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
+	let pos = expr.start_position();
+	let text = src[expr.byte_range()].to_owned();
+	let (route, note, keys) = if is_call(expr.kind()) {
+		let name = call_name(expr, src);
+		(
+			"helper_returns_tag",
+			Some(format!("returned by {name}()")),
+			vec![name.to_owned()],
+		)
+	} else {
+		(
+			"header_js_array",
+			Some("no script tag in the pushed expression".to_owned()),
+			Vec::new(),
+		)
+	};
+	Record {
+		file: ctx.file.to_owned(),
+		line: pos.row + 1,
+		col: pos.column + 1,
+		route,
+		site_scope: "product",
+		route_note: note,
+		kind: "script",
+		src: Some(Src {
+			raw: text,
+			search_keys: keys,
+			confidence: "fuzzy",
+			..Src::default()
+		}),
+		class: "unknown".to_owned(),
+		class_reason: if route == "helper_returns_tag" {
+			"helper_call"
+		} else {
+			"unreadable"
+		}
+		.to_owned(),
+		target_status: "unresolved",
+		rel: None,
+		script_type: None,
+		is_async: false,
+		defer: false,
+		inline: None,
+	}
+}
+
+/// The tags of one file; `rel` is the repository-relative path.
+#[must_use]
+pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
+	let Ok(bytes) = fs::read(Path::new(&cfg.root).join(rel)) else {
+		return Vec::new();
+	};
+	let src = String::from_utf8_lossy(&bytes);
+	let ctx = Ctx {
+		cfg,
+		file: rel,
+		vars: cfg.vars_for(rel),
+	};
+	let mut out = Vec::new();
+	let lower_has = |needle: &str| src.contains(needle);
+	if lower_has("<script") || lower_has("<link") || lower_has("<SCRIPT") {
+		let starts = line_starts(&src);
+		let tpl = html_template(&src);
+		records_of(
+			&ctx,
+			&tpl,
+			&Place::Source(&starts),
+			"tpl_script_tag",
+			&mut out,
+		);
+	}
+	if src.contains("['js']") || src.contains("[\"js\"]") {
+		scan_header_pushes(&ctx, &src, &mut out);
+	}
+	if cfg.is_sample(rel) {
+		for record in &mut out {
+			record.site_scope = "sample";
+		}
+	}
+	out.sort_by_key(|r| (r.line, r.col));
+	out
+}

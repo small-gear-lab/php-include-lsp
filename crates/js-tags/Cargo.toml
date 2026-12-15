@@ -1,0 +1,17 @@
+[package]
+name = "js-tags"
+description = "Finds the script tags of a PHP repository, resolves where they load from and classifies them (see docs/js-tags.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+include-resolver = { path = "../include-resolver" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tree-sitter = "0.27"
+tree-sitter-php = "0.25.2"

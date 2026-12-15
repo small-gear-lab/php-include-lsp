@@ -1,0 +1,161 @@
+//! The js settings of the mapping file (`.intelephense-inject.json`): `jsWebRoot`, `jsOwnHosts`, `jsVars`, `jsClasses`.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// One rule of `jsClasses`: the first rule whose `host` and `path` both match decides the class.
+#[derive(Debug, Clone)]
+pub struct Rule {
+	pub name: String,
+	pub class: String,
+	pub host: Option<String>,
+	/// prefix of the path relative to the web root (no leading slash)
+	pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+	/// absolute path of the repository root
+	pub root: String,
+	/// repository-relative directory the URL `/` maps to (with a trailing slash, or empty)
+	pub web_root: String,
+	pub own_hosts: Vec<String>,
+	/// PHP variable (canonical form) -> the values it may hold (several candidates are all tried)
+	pub vars: HashMap<String, Vec<String>>,
+	/// `scopes[].jsVars`: (repository-relative path prefix, variables), overriding `vars` below that prefix
+	pub scope_vars: Vec<(String, HashMap<String, Vec<String>>)>,
+	pub rules: Vec<Rule>,
+	/// repository-relative directories (with a trailing slash) that hold templates and samples the product does not use
+	pub sample_paths: Vec<String>,
+}
+
+fn strings(value: Option<&Value>) -> Vec<String> {
+	value
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.filter_map(|v| v.as_str().map(str::to_owned))
+		.collect()
+}
+
+/// `{"$a['k']": "x", "$b['k']": ["x", "y"]}` -> variable -> values
+fn var_map(value: Option<&Value>) -> HashMap<String, Vec<String>> {
+	value
+		.and_then(Value::as_object)
+		.map(|o| {
+			o.iter()
+				.filter_map(|(k, v)| {
+					let values = match v {
+						Value::String(s) => vec![s.clone()],
+						Value::Array(items) => items
+							.iter()
+							.filter_map(|i| i.as_str().map(str::to_owned))
+							.collect(),
+						_ => return None,
+					};
+					(!values.is_empty()).then(|| (crate::canon(k), values))
+				})
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+fn with_slash(path: &str) -> String {
+	if path.is_empty() || path.ends_with('/') {
+		path.to_owned()
+	} else {
+		format!("{path}/")
+	}
+}
+
+impl Config {
+	/// Read the settings from the parsed mapping file; `root` is the repository root.
+	#[must_use]
+	pub fn from_json(root: &str, cfg: &Value) -> Self {
+		let rules = cfg
+			.get("jsClasses")
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+			.filter_map(|r| {
+				let get = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
+				Some(Rule {
+					name: get("name").unwrap_or_default(),
+					class: get("class")?,
+					host: get("host"),
+					path: get("path"),
+				})
+			})
+			.collect();
+		let scope_vars = cfg
+			.get("scopes")
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+			.filter_map(|s| {
+				let path = with_slash(s.get("path")?.as_str()?);
+				Some((path, var_map(s.get("jsVars"))))
+			})
+			.collect();
+		Self {
+			root: root.to_owned(),
+			web_root: with_slash(cfg.get("jsWebRoot").and_then(Value::as_str).unwrap_or("")),
+			own_hosts: strings(cfg.get("jsOwnHosts")),
+			vars: var_map(cfg.get("jsVars")),
+			scope_vars,
+			rules,
+			sample_paths: strings(cfg.get("jsSamplePaths"))
+				.iter()
+				.map(|p| with_slash(p))
+				.collect(),
+		}
+	}
+
+	/// The file is under one of the `jsSamplePaths`.
+	#[must_use]
+	pub fn is_sample(&self, rel_file: &str) -> bool {
+		self
+			.sample_paths
+			.iter()
+			.any(|prefix| rel_file.starts_with(prefix.as_str()))
+	}
+
+	/// Load the settings that apply to `file_path` (None when there is no mapping file above it).
+	#[must_use]
+	pub fn load(file_path: &str) -> Option<Self> {
+		let (root, cfg) = include_resolver::find_config(file_path)?;
+		Some(Self::from_json(&root, &cfg))
+	}
+
+	/// The variables for a repository-relative file: the global ones, overridden by the longest matching scope.
+	#[must_use]
+	pub fn vars_for(&self, rel_file: &str) -> HashMap<String, Vec<String>> {
+		let mut vars = self.vars.clone();
+		let best = self
+			.scope_vars
+			.iter()
+			.filter(|(prefix, _)| rel_file.starts_with(prefix.as_str()))
+			.max_by_key(|(prefix, _)| prefix.len());
+		if let Some((_, scoped)) = best {
+			vars.extend(scoped.clone());
+		}
+		vars
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn sample_paths_are_prefixes_of_directories() {
+		let cfg = Config::from_json(
+			"/r",
+			&serde_json::json!({"jsSamplePaths": ["web/_sample", "web/tpl/sample/"]}),
+		);
+		assert!(cfg.is_sample("web/_sample/a.tpl"));
+		assert!(cfg.is_sample("web/tpl/sample/x/b.tpl"));
+		assert!(!cfg.is_sample("web/_sample_other/a.tpl"));
+	}
+}
