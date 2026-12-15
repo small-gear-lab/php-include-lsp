@@ -168,7 +168,8 @@ are what a person greps for. It is not a model of JavaScript (no regular express
 path": every record whose URL (`url`, `raw`, `host`, `key`) or inline script (`inline_url`, `inline_host`, `global`, `call`) has the text in it,
 matched without case. `scope` (default `product`; `sample`, `vendor`, `any`) and `class` (`third-party`, ...) narrow it, `limit` (default 100)
 caps the list, and `count`, `files` and `by_file` are of all the matches. Every match has the file, the line, the route, the class, the
-status, what matched, and the search keys to give to `git log -S`. It needs every file to have been read; the daemon reads them when the
+status, what matched, the search keys to give to `git log -S`, and `reach` (the pages the file belongs to, as in `js_tags`: a template that is
+included by many pages answers "this tag is written here, and these pages show it"). It needs every file to have been read; the daemon reads them when the
 index is whole (while the index is being built the answer is provisional).
 
 ### `reach`

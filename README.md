@@ -320,7 +320,7 @@ absolute or relative to the working directory):
   the file exists (`target_status`), and the pages the file belongs to (`reach`). Inline scripts are listed with their size, their
   PHP expressions, and what they say: the URLs and hosts in their strings, the globals they define and the functions they call
 - `find_js_tags(file, query)`: where the tags of a host, a global (`_taboola`, `twq`) or a path are, in the whole repository: the file, the line,
-  what matched (a URL, a host, or what an inline script says), the class and the status, narrowed by `class` (`third-party`) and `scope`
+  what matched (a URL, a host, or what an inline script says), the class, the status and the pages it reaches, narrowed by `class` (`third-party`) and `scope`
 - `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those that PHP pushes onto an array a template prints),
   the PHP includes that put it into an inline script, and the pages they belong to. A script that does not exist is found by the URL
   of the tags (`x.js` that is served from `x.php`)

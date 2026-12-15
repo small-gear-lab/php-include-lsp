@@ -232,11 +232,12 @@ fn findable(record: &Record) -> Vec<(&'static str, String)> {
 ///
 /// The files are grouped, and the matches (up to `limit`) are listed. Needs every file to have been read (the daemon does it).
 #[must_use]
-pub fn find_tags(store: &Store, find: &Find) -> Value {
+pub fn find_tags(store: &Store, index: &Index, find: &Find) -> Value {
 	let needle = find.query.to_lowercase();
 	let scope = find.scope.as_deref().unwrap_or("product");
 	let mut snapshot = store.snapshot();
 	snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+	let mut reach = ReachCache::new(index);
 	let mut matches: Vec<Value> = Vec::new();
 	let mut per_file: Vec<(String, usize)> = Vec::new();
 	let mut total = 0usize;
@@ -263,12 +264,14 @@ pub fn find_tags(store: &Store, find: &Find) -> Value {
 			total += 1;
 			in_file += 1;
 			if matches.len() < find.limit {
+				let pages = reach.reach(rel);
 				matches.push(json!({
 					"file": rel, "line": record.line, "route": record.route, "site_scope": record.site_scope,
 					"class": record.class, "class_reason": record.class_reason, "target_status": record.target_status,
 					"matched": seen.iter().take(4).map(|(f, v)| json!({"field": f, "value": v})).collect::<Vec<_>>(),
 					"search_keys": record.inline.as_ref().map(crate::Inline::search_keys).or_else(|| record.src.as_ref().map(|s| s.search_keys.clone())),
 					"inline_bytes": record.inline.as_ref().map(|i| i.bytes),
+					"reach": {"pages": pages.pages, "fuzzy_pages": pages.fuzzy_pages, "entries": pages.entries},
 				}));
 			}
 		}
@@ -564,7 +567,7 @@ mod tests {
 
 	#[test]
 	fn the_tags_of_a_host_or_a_global_are_found_wherever_they_are_written() {
-		let (dir, store, _index) = repo(
+		let (dir, store, index) = repo(
 			"query-find",
 			&[
 				(
@@ -584,6 +587,7 @@ mod tests {
 		let find = |query: &str, class: Option<&str>| {
 			find_tags(
 				&store,
+				&index,
 				&Find {
 					query: query.to_owned(),
 					scope: None,
@@ -596,6 +600,12 @@ mod tests {
 		let taboola = find("TABOOLA", None);
 		assert_eq!(taboola["count"], 2, "{taboola}");
 		assert_eq!(taboola["files"], 1);
+		// every match says which pages it belongs to (nothing includes head.tpl here: it is its own page)
+		assert!(
+			taboola["matches"][0]["reach"]["pages"].is_u64()
+				&& taboola["matches"][0]["reach"]["entries"].is_array(),
+			"{taboola}"
+		);
 		let fields: Vec<&str> = taboola["matches"]
 			.as_array()
 			.unwrap()

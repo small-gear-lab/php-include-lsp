@@ -291,6 +291,7 @@ impl Daemon {
 			"page_scripts" => js_tags::page_scripts(&repo.js, &index, &rel),
 			"find_js_tags" => js_tags::find_tags(
 				&repo.js,
+				&index,
 				&js_tags::Find {
 					query: text("query").unwrap_or("").to_owned(),
 					scope: text("scope").map(str::to_owned),

@@ -489,6 +489,21 @@ fn found_text(result: &Value) -> String {
 			m["target_status"].as_str().unwrap_or(""),
 			matched.join(", ")
 		));
+		let pages = m["reach"]["pages"].as_u64().unwrap_or(0);
+		if pages > 0 {
+			let entries: Vec<&str> = m["reach"]["entries"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter_map(Value::as_str)
+				.take(3)
+				.collect();
+			out.push(format!(
+				"      on {pages} page(s): {}{}",
+				entries.join(", "),
+				if pages > 3 { ", ..." } else { "" }
+			));
+		}
 	}
 	if result["truncated"].as_bool().unwrap_or(false) {
 		out.push("  ... more (raise `limit`); the files with the most matches:".to_owned());
