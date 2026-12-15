@@ -372,6 +372,27 @@ fn tags_text(file: &str, result: &Value) -> String {
 		let note = tag["route_note"]
 			.as_str()
 			.map_or_else(String::new, |n| format!("  [{n}]"));
+		// a call of a helper function: the tags of the function
+		let helped = tag["helper_tags"]
+			.as_array()
+			.filter(|tags| !tags.is_empty())
+			.map_or_else(String::new, |tags| {
+				let shown: Vec<&str> = tags
+					.iter()
+					.filter_map(|t| t["resolved"].as_str().or_else(|| t["local_path"].as_str()))
+					.take(4)
+					.collect();
+				let more = if tags.len() > shown.len() {
+					", ..."
+				} else {
+					""
+				};
+				format!(
+					"  => the function writes {} tag(s): {}{more}",
+					tags.len(),
+					shown.join(", ")
+				)
+			});
 		let why = tag["target_reason"]["code"]
 			.as_str()
 			.map_or_else(String::new, |code| {
@@ -384,7 +405,7 @@ fn tags_text(file: &str, result: &Value) -> String {
 					)
 			});
 		out.push(format!(
-			"  L{:<5} {:<19} {}{scope} / {:<10} {what}{note}{why}",
+			"  L{:<5} {:<19} {}{scope} / {:<10} {what}{note}{why}{helped}",
 			tag["site"]["line"].as_u64().unwrap_or(0),
 			tag["route"].as_str().unwrap_or(""),
 			tag["class"].as_str().unwrap_or(""),

@@ -54,8 +54,8 @@ fn main() {
 		index.build();
 	}
 	let mut reach = with_reach.then(|| js_tags::ReachCache::new(&index));
-	let stdout = std::io::stdout();
-	let mut out = stdout.lock();
+	// all the files first: a call of a helper function is tied to the tags the function writes, which may be in another file
+	let mut scans: Vec<(String, Vec<js_tags::Record>)> = Vec::new();
 	for file in files {
 		// the files are relative to --root, but the records are relative to the root of the mapping file
 		let abs = if Path::new(&file).is_absolute() {
@@ -66,9 +66,16 @@ fn main() {
 		let rel = abs
 			.strip_prefix(&cfg.root)
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
+		let records = js_tags::scan_file(&cfg, &rel);
+		scans.push((rel, records));
+	}
+	let helpers = js_tags::HelperIndex::new(scans.iter().flat_map(|(_, records)| records.iter()));
+	let stdout = std::io::stdout();
+	let mut out = stdout.lock();
+	for (rel, mut records) in scans {
 		let mut last_line = 0;
 		let mut ordinal = 0;
-		let mut records = js_tags::scan_file(&cfg, &rel);
+		helpers.link(&mut records);
 		if let Some(cache) = reach.as_mut()
 			&& !records.is_empty()
 		{

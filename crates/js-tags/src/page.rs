@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use include_index::Index;
 use include_resolver::Label;
 
-use crate::Store;
+use crate::{HelperIndex, Store};
 
 /// The most files one page may have; the include graph of a legacy repository can be much larger than any page.
 const MAX_FILES: usize = 2000;
@@ -57,9 +57,16 @@ impl<'a> PageCache<'a> {
 		};
 		let mut seen: HashSet<String> = HashSet::from([entry.to_owned()]);
 		let mut queue = vec![entry.to_owned()];
+		let mut calls: Vec<String> = Vec::new();
 		while let Some(rel) = queue.pop() {
 			let scan = self.store.get(&rel);
 			for record in &scan.records {
+				if let Some(name) = HelperIndex::called(record) {
+					calls.push(name.to_owned());
+				}
+				if record.function.is_some() {
+					continue; // written inside a function: a call of it puts the tag into the page (below)
+				}
 				let local = record
 					.src
 					.as_ref()
@@ -94,6 +101,18 @@ impl<'a> PageCache<'a> {
 							queue.push(child.to_owned());
 						}
 					}
+				}
+			}
+		}
+		// the scripts that the helper functions called by the files of the page write
+		if !calls.is_empty() {
+			let snapshot = self.store.snapshot();
+			let helpers = HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter()));
+			for tag in calls.iter().flat_map(|name| helpers.tags_of(name)) {
+				if let Some(path) = tag.local_path.as_ref().filter(|p| is_javascript(p))
+					&& !page.scripts.contains(path)
+				{
+					page.scripts.push(path.clone());
 				}
 			}
 		}

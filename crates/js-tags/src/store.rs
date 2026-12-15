@@ -80,6 +80,22 @@ impl Store {
 		scan
 	}
 
+	/// What is held now, without looking at the files (a long-lived process fills the store once, see the daemon).
+	///
+	/// # Panics
+	///
+	/// Panics if the lock of the store was poisoned by a thread that panicked while holding it.
+	#[must_use]
+	pub fn snapshot(&self) -> Vec<(String, Arc<FileScan>)> {
+		self
+			.files
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|(rel, (_, scan))| (rel.clone(), Arc::clone(scan)))
+			.collect()
+	}
+
 	/// Forget a file (it is read again at the next `get`).
 	///
 	/// # Panics

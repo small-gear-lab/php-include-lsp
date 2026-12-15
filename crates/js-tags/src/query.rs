@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, path::Path};
 use include_index::Index;
 use serde_json::{Value, json};
 
-use crate::{PageCache, ReachCache, Store};
+use crate::{HelperIndex, PageCache, ReachCache, Store};
 
 /// How many entry points are listed for a script.
 const MAX_PAGES: usize = 30;
@@ -16,19 +16,23 @@ const MAX_PAGES: usize = 30;
 pub fn file_tags(store: &Store, index: &Index, rel: &str) -> Value {
 	let scan = store.get(rel);
 	let reach = (!scan.records.is_empty()).then(|| ReachCache::new(index).reach(rel));
+	let mut records = scan.records.clone();
+	if records.iter().any(|r| HelperIndex::called(r).is_some()) {
+		// a call of a helper function is tied to the tags the function writes, which may be in any file
+		let snapshot = store.snapshot();
+		HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter())).link(&mut records);
+	}
 	let mut last_line = 0;
 	let mut ordinal = 0;
-	let tags: Vec<Value> = scan
-		.records
-		.iter()
-		.map(|record| {
+	let tags: Vec<Value> = records
+		.into_iter()
+		.map(|mut record| {
 			ordinal = if record.line == last_line {
 				ordinal + 1
 			} else {
 				0
 			};
 			last_line = record.line;
-			let mut record = record.clone();
 			record.reach.clone_from(&reach);
 			record.to_json(ordinal)
 		})
@@ -242,6 +246,65 @@ mod tests {
 		let found = who_loads(&store, &index, &files, "js/dyn.js");
 		assert_eq!(found["exists"], false);
 		assert_eq!(found["loaders"][0]["file"], "page.tpl", "{found}");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A helper class that returns script tags, a page that pushes the result onto the header, and a function nobody calls.
+	fn helper_fixture(name: &str) -> (PathBuf, Store, Index) {
+		repo(
+			name,
+			&[
+				(
+					"widget.php",
+					"<?php\nclass W {\n\tpublic function getJavaScriptTag() {\n\t\treturn \"<script src='/js/slider.js'></script>\\n<script src='/js/easing.js'></script>\";\n\t}\n}\n\
+					 function unused_tags() {\n\treturn '<script src=\"/js/unused.js\"></script>';\n}\n",
+				),
+				(
+					"page.tpl",
+					"<?php\n$w = new W();\n$_header['js'][] = $w->getJavaScriptTag();\n",
+				),
+				("index.php", "<?php include __DIR__ . '/page.tpl';\n"),
+				("other.php", "<?php include __DIR__ . '/widget.php';\n"),
+				("js/slider.js", "function slider() {}\n"),
+				("js/easing.js", "function easing() {}\n"),
+				("js/unused.js", "function unused() {}\n"),
+			],
+		)
+	}
+
+	#[test]
+	fn a_call_of_a_helper_is_tied_to_the_tags_the_function_writes() {
+		let (dir, store, index) = helper_fixture("query-helper");
+		for file in ["widget.php", "page.tpl"] {
+			store.get(file); // the process has read the files (the daemon does)
+		}
+		let tags = file_tags(&store, &index, "page.tpl");
+		let call = &tags["tags"][0];
+		assert_eq!(call["route"], "helper_returns_tag");
+		let linked: Vec<&str> = call["helper_tags"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter_map(|t| t["local_path"].as_str())
+			.collect();
+		assert_eq!(linked, ["js/slider.js", "js/easing.js"], "{call}");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn the_scripts_a_helper_writes_belong_to_the_pages_that_call_it_only() {
+		let (dir, store, index) = helper_fixture("query-helper-page");
+		store.get("widget.php");
+		// index.php includes page.tpl, which calls the helper: the page has the scripts of the helper ...
+		assert_eq!(
+			page_scripts(&store, &index, "index.php")["scripts"],
+			json!(["js/easing.js", "js/slider.js"])
+		);
+		// ... but a page that only includes the file that defines the functions has none: nothing calls them
+		assert_eq!(
+			page_scripts(&store, &index, "other.php")["scripts"],
+			json!([])
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

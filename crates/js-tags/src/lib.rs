@@ -3,6 +3,7 @@
 //! The index holds static facts of the current tree only. It knows nothing about git history.
 
 mod config;
+mod helper;
 mod page;
 mod query;
 mod reach;
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 pub use config::{Config, Rule};
+pub use helper::{HelperIndex, HelperTag};
 pub use include_index::Index;
 pub use page::{PageCache, PageSet};
 pub use query::{entries_of, file_tags, page_scripts, who_loads};
@@ -50,6 +52,10 @@ pub struct Record {
 	/// `sample` when the file is under `jsSamplePaths`, otherwise `product`
 	pub site_scope: &'static str,
 	pub route_note: Option<String>,
+	/// the function or method whose body writes the tag (`php_string_tag`)
+	pub function: Option<String>,
+	/// for `helper_returns_tag`: the tags of the function that is called (see `HelperIndex::link`)
+	pub helper_tags: Vec<HelperTag>,
 	pub kind: &'static str,
 	pub src: Option<Src>,
 	pub class: String,
@@ -106,6 +112,8 @@ impl Record {
 			"site_scope": self.site_scope,
 			"route": self.route,
 			"route_note": self.route_note,
+			"function": self.function,
+			"helper_tags": (self.route == "helper_returns_tag").then(|| self.helper_tags.iter().map(HelperTag::to_json).collect::<Vec<_>>()),
 			"kind": self.kind,
 			"src": src,
 			"class": self.class,
@@ -213,6 +221,8 @@ fn records_of(
 			route,
 			site_scope: "product",
 			route_note: None,
+			function: None,
+			helper_tags: Vec::new(),
 			kind: "script",
 			src: None,
 			class: "in-house".to_owned(),
@@ -330,7 +340,14 @@ fn parse_php(src: &str) -> Option<Tree> {
 	parser.parse(src, None)
 }
 
-fn scan_header_pushes(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
+/// Reads the pushes onto `$_header['js']`; returns the ranges of the expressions that were read.
+fn scan_header_pushes(
+	ctx: &Ctx,
+	src: &str,
+	tree: &Tree,
+	out: &mut Vec<Record>,
+) -> Vec<Range<usize>> {
+	let mut handled = Vec::new();
 	let mut stack = vec![tree.root_node()];
 	while let Some(node) = stack.pop() {
 		if node.kind() == "assignment_expression" {
@@ -340,6 +357,7 @@ fn scan_header_pushes(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) 
 				if tpl.text.trim().is_empty() {
 					continue; // `$_header['js'][] = '';`
 				}
+				handled.push(expr.byte_range());
 				let pos = expr.start_position();
 				let before = out.len();
 				records_of(
@@ -353,6 +371,107 @@ fn scan_header_pushes(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) 
 					out.push(unresolved(ctx, expr, src));
 				}
 			}
+		}
+		let mut cursor = node.walk();
+		let mut children: Vec<Node> = node.children(&mut cursor).collect();
+		children.reverse();
+		stack.extend(children);
+	}
+	handled
+}
+
+/// The name of the function or method whose body holds the node.
+fn enclosing_function(node: Node, src: &str) -> Option<String> {
+	let mut current = node.parent();
+	while let Some(parent) = current {
+		if matches!(parent.kind(), "function_definition" | "method_declaration") {
+			return parent
+				.child_by_field_name("name")
+				.map(|n| src[n.byte_range()].to_owned());
+		}
+		current = parent.parent();
+	}
+	None
+}
+
+/// Whether the node is (a part of) what is pushed onto `$_header['style']`.
+fn pushed_to_styles(node: Node, src: &str) -> bool {
+	let mut current = node.parent();
+	while let Some(parent) = current {
+		if parent.kind() == "assignment_expression" {
+			let left: String = parent
+				.child_by_field_name("left")
+				.map_or(String::new(), |l| src[l.byte_range()].to_owned())
+				.chars()
+				.filter(|c| !c.is_whitespace() && *c != '"')
+				.collect();
+			let left = left.replace('"', "'");
+			return left == "$_header['style'][]" || left == "$_header['style']";
+		}
+		if matches!(
+			parent.kind(),
+			"expression_statement" | "function_definition" | "method_declaration"
+		) {
+			return false;
+		}
+		current = parent.parent();
+	}
+	false
+}
+
+/// Tags that PHP code writes as strings (`$tags[] = '<script src="' . $base . 'x.js"></script>'`, `echo "<script ...>"`), except
+/// the pushes onto `$_header['js']` that `handled` covers. A concatenation is read as one text; a tag in a function body is
+/// noted with the name of the function, so that a call of it can be tied to the tags it writes.
+fn scan_php_strings(
+	ctx: &Ctx,
+	src: &str,
+	tree: &Tree,
+	handled: &[Range<usize>],
+	out: &mut Vec<Record>,
+) {
+	let mut stack = vec![tree.root_node()];
+	while let Some(node) = stack.pop() {
+		let concatenation = node.kind() == "binary_expression"
+			&& node
+				.child_by_field_name("operator")
+				.is_some_and(|o| &src[o.byte_range()] == ".");
+		if matches!(
+			node.kind(),
+			"string" | "encapsed_string" | "heredoc" | "nowdoc"
+		) || concatenation
+		{
+			let covered = handled
+				.iter()
+				.any(|r| r.start <= node.start_byte() && node.end_byte() <= r.end);
+			let text = src[node.byte_range()].to_ascii_lowercase();
+			if !covered && (text.contains("<script") || text.contains("<link")) {
+				let mut tpl = Template::default();
+				eval_expr(node, src, &mut tpl);
+				let pos = node.start_position();
+				let before = out.len();
+				let route = if pushed_to_styles(node, src) {
+					"header_style_array"
+				} else {
+					"php_string_tag"
+				};
+				records_of(
+					ctx,
+					&tpl,
+					&Place::Expr(pos.row + 1, pos.column + 1),
+					route,
+					out,
+				);
+				let function = enclosing_function(node, src);
+				for record in &mut out[before..] {
+					record.function.clone_from(&function);
+					if record.route_note.is_none() {
+						record.route_note = function
+							.as_ref()
+							.map(|f| format!("written by the function {f}"));
+					}
+				}
+			}
+			continue; // the parts of a string are read with it
 		}
 		let mut cursor = node.walk();
 		let mut children: Vec<Node> = node.children(&mut cursor).collect();
@@ -387,6 +506,8 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 		route,
 		site_scope: "product",
 		route_note: note,
+		function: None,
+		helper_tags: Vec::new(),
 		kind: "script",
 		src: Some(Src {
 			raw: text,
@@ -461,13 +582,25 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 			&mut out,
 		);
 	}
-	if has_pushes && let Some(tree) = &tree {
-		scan_header_pushes(&ctx, &src, tree, &mut out);
-	}
-	if cfg.is_sample(rel) {
-		for record in &mut out {
-			record.site_scope = "sample";
+	if let Some(tree) = &tree {
+		let handled = if has_pushes {
+			scan_header_pushes(&ctx, &src, tree, &mut out)
+		} else {
+			Vec::new()
+		};
+		if has_tags {
+			scan_php_strings(&ctx, &src, tree, &handled, &mut out);
 		}
+	}
+	let scope = if cfg.is_sample(rel) {
+		"sample"
+	} else if cfg.is_vendor(rel) {
+		"vendor"
+	} else {
+		"product"
+	};
+	for record in &mut out {
+		record.site_scope = scope;
 	}
 	out.sort_by_key(|r| (r.line, r.col));
 	out
@@ -544,6 +677,62 @@ pub fn inline_scripts(src: &str) -> Vec<InlineScript> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn php(src: &str) -> Vec<Record> {
+		let cfg = Config::from_json(
+			"/nonexistent",
+			&serde_json::json!({"jsVendorPaths": ["libs"], "jsSamplePaths": ["sample"]}),
+		);
+		scan_source(&cfg, "page.php", src)
+	}
+
+	#[test]
+	fn tags_written_as_php_strings_are_found_with_the_function_that_writes_them() {
+		let records = php(
+			"<?php\nfunction tags($v) {\n\treturn '<script src=\"/js/a.js\"></script>' . \"\\n\" . '<script src=\"/js/' . $v . '.js\"></script>';\n}\n\
+			 echo \"<script src='/js/top.js'></script>\";\n\
+			 $_header['style'][] = '<link rel=\"stylesheet\" href=\"/css/a.css\">';\n\
+			 $_header['js'][] = '<script src=\"/js/pushed.js\"></script>';\n",
+		);
+		let found: Vec<(&str, Option<&str>, String)> = records
+			.iter()
+			.map(|r| {
+				(
+					r.route,
+					r.function.as_deref(),
+					r.src.as_ref().map_or_else(String::new, |s| s.raw.clone()),
+				)
+			})
+			.collect();
+		assert_eq!(
+			found,
+			[
+				("php_string_tag", Some("tags"), "/js/a.js".to_owned()),
+				(
+					"php_string_tag",
+					Some("tags"),
+					"/js/<?= $v ?>.js".to_owned()
+				),
+				("php_string_tag", None, "/js/top.js".to_owned()),
+				("header_style_array", None, "/css/a.css".to_owned()),
+				// a push onto `$_header['js']` is read as such, once
+				("header_js_array", None, "/js/pushed.js".to_owned()),
+			]
+		);
+	}
+
+	#[test]
+	fn third_party_code_and_samples_have_a_scope_of_their_own() {
+		let cfg = Config::from_json(
+			"/nonexistent",
+			&serde_json::json!({"jsVendorPaths": ["libs"], "jsSamplePaths": ["sample"]}),
+		);
+		let tag = "<script src=\"/js/a.js\"></script>";
+		let scope = |file: &str| scan_source(&cfg, file, tag)[0].site_scope;
+		assert_eq!(scope("libs/x.tpl"), "vendor");
+		assert_eq!(scope("sample/x.tpl"), "sample");
+		assert_eq!(scope("tpl/x.tpl"), "product");
+	}
 
 	#[test]
 	fn event_attributes_and_javascript_urls_are_scripts_too() {

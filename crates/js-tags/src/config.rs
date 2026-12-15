@@ -30,6 +30,8 @@ pub struct Config {
 	pub rules: Vec<Rule>,
 	/// repository-relative directories (with a trailing slash) that hold templates and samples the product does not use
 	pub sample_paths: Vec<String>,
+	/// directories of third-party code that is part of the repository (libraries): `site_scope` is `vendor` (`jsVendorPaths`)
+	pub vendor_paths: Vec<String>,
 	/// the `RewriteRule`s of the `.htaccess` files (`jsHtaccess`; by default the one of the web root)
 	pub rewrites: Rewrites,
 	/// URL prefixes (no leading slash) that another system serves, e.g. through a proxy of the web server (`jsProxyPrefixes`)
@@ -126,7 +128,20 @@ impl Config {
 				.iter()
 				.map(|p| with_slash(p))
 				.collect(),
+			vendor_paths: strings(cfg.get("jsVendorPaths"))
+				.iter()
+				.map(|p| with_slash(p))
+				.collect(),
 		}
+	}
+
+	/// The file is under one of the `jsVendorPaths`.
+	#[must_use]
+	pub fn is_vendor(&self, rel_file: &str) -> bool {
+		self
+			.vendor_paths
+			.iter()
+			.any(|prefix| rel_file.starts_with(prefix.as_str()))
 	}
 
 	/// The file is under one of the `jsSamplePaths`.

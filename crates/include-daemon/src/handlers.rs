@@ -224,6 +224,8 @@ impl Daemon {
 		let number = |key: &str| p.get(key).and_then(Value::as_u64);
 		repo.ensure_scanned(path); // while the index is being built: this file's own edges are there at once
 		if method == "who_loads_js"
+			|| method == "js_tags"
+			|| method == "page_scripts"
 			|| (method == "js_entries"
 				&& std::path::Path::new(&path)
 					.extension()

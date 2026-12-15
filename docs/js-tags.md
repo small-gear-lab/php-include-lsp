@@ -41,6 +41,7 @@ record; the number of pages goes to `reach`. Per-page expansion belongs to `page
 |---|---|
 | `product` | the file is part of the product |
 | `sample` | the file is under a directory of `jsSamplePaths`: designer samples and templates the product does not use |
+| `vendor` | the file is under a directory of `jsVendorPaths`: third-party code that is part of the repository (libraries such as Zend, mpdf, a WordPress copy) |
 
 It is a separate axis from `class`: a third-party tag inside a sample is still `third-party`, and `sample` tells you it does not run.
 Filter on it first (`site_scope == "product"`), then look at `class`.
@@ -53,7 +54,9 @@ The values are meant to be read as they are. The MCP tool description and the JS
 |---|---|
 | `header_js_array` | pushed onto `$_header['js'][]` (or `= array(...)`), printed by a shared header template's `foreach` |
 | `tpl_script_tag` | written directly in a `.tpl` / `.php` as `<script src=...>` |
-| `helper_returns_tag` | a function or method returns the tag string (`getJavaScriptTag()`, `fGetHighchartsScriptTags()`) |
+| `helper_returns_tag` | a function or method returns the tag string (`getJavaScriptTag()`, `fGetHighchartsScriptTags()`); the record is the call, and `helper_tags` lists the tags that the function writes (see below) |
+| `php_string_tag` | PHP code writes the tag as a string (`$tags[] = '<script src="' . $base . '"></script>'`, `echo "<script ..."`); `function` names the function or method whose body writes it |
+| `header_style_array` | a `<link>` pushed onto `$_header['style']`, printed by a shared header template |
 | `document_write` | `document.write('<script src=...>')` inside JavaScript |
 | `dom_create_element` | `document.createElement('script')` |
 | `inline_script` | `<script>` without `src` |
@@ -182,6 +185,8 @@ Added to the existing `.intelephense-inject.json`:
   (a file that exists is still `exists`). The settings of the web server are not read: the prefixes are told here.
 - `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
   `site_scope: "sample"`.
+- `jsVendorPaths`: directories (prefixes) of third-party code that is part of the repository; every tag below them gets `site_scope: "vendor"`
+  (they are used, but they are not the product's own scripts: a `<script>` in the mail library is not a script of a page).
 - `jsClasses`: rules with `name`, `class`, and `host` and/or `path`. The first rule whose fields all match decides.
   `host` matches the host or a subdomain of it. `path` is a prefix of the path **relative to the web root** (`js/highcharts/`),
   not of the repository path. A rule with neither is ignored.
@@ -212,7 +217,7 @@ so a variable there does not matter.
 
 ## Status of the first version
 
-Done: `header_js_array`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
+Done: `header_js_array`, `header_style_array`, `php_string_tag`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
 `document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above, `reach`.
 
 Notes:
@@ -222,6 +227,15 @@ Notes:
 - Hosts are compared without case and port; `/../x.js` cannot leave the web root.
 - A URL of this site written without a host takes the first of `jsOwnHosts` when the `jsClasses` rules are matched.
 
+### Helper functions
+
+A function that returns script tags writes them as strings in its body. Those tags are records of their own (`php_string_tag`, with
+`function`). A call of the function (`$_header['js'][] = $w->getJavaScriptTag()`) is a `helper_returns_tag` record whose `helper_tags`
+are the tags written by the functions of that name anywhere in the repository (a method that several classes define is tied to the
+tags of all of them). A tag that a function writes belongs to the pages that call the function, not to every page that includes the file
+that defines it: `PageCache` leaves it out of a page unless the page calls the function. Resolving a call needs every file to have been
+read: the daemon does it before it answers `js_tags` and `page_scripts`, and `js-tags-scan` reads all files first.
+
 Known gaps found by review (not fixed yet):
 - `document.write()` is searched in a fixed 80-byte window, not in the arguments of each call;
 - the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
@@ -229,7 +243,8 @@ Known gaps found by review (not fixed yet):
 Not yet:
 - `emitted_by` is always `null` (the template that prints `$_header['js']` is not looked for yet).
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
-- tags that PHP `echo`es as a string outside `$_header['js']`, and `$_header['style']` pushes.
+- a helper that returns what another helper returns (`fGetJqueryAutocompletePluginScriptTags` takes the output of `fGetJqueryAutocompleteScriptTags`);
+  `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.
 - the body of an inline script is not parsed (position and size only).
 
 Library: besides the index,
