@@ -36,17 +36,30 @@ pub fn file_tags(store: &Store, index: &Index, rel: &str) -> Value {
 	json!({"file": rel, "tags": tags})
 }
 
-/// Who loads a repository-relative script.
-///
-/// The tags that point to it (`<script src>`, also those pushed onto `$_header['js']`), the PHP includes that put it into an
-/// inline script, and the pages those files belong to. `files` are the repository-relative files to look in (the templates and PHP files of the repository).
-#[must_use]
-pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -> Value {
+fn is_javascript(path: &str) -> bool {
+	Path::new(path)
+		.extension()
+		.is_some_and(|e| e.eq_ignore_ascii_case("js"))
+}
+
+/// The places that load a script: the JSON of each, the files they are in, and the note of the first tag that says how the URL
+/// was resolved (`x.js` served from `x.php`).
+struct Loaders {
+	places: Vec<Value>,
+	files: BTreeSet<String>,
+	note: Option<String>,
+}
+
+/// Who loads a repository-relative script: the tags that point to it (`<script src>`, also those pushed onto `$_header['js']`) and
+/// the PHP includes that put it into an inline script. `files` are the repository-relative files to look in.
+fn find_loaders(store: &Store, index: &Index, files: &[String], script: &str) -> Loaders {
 	let root = &store.cfg().root;
 	let web_root = &store.cfg().web_root;
-	let mut loaders: Vec<Value> = Vec::new();
-	let mut loader_files: BTreeSet<String> = BTreeSet::new();
-	let mut note: Option<String> = None;
+	let mut found = Loaders {
+		places: Vec::new(),
+		files: BTreeSet::new(),
+		note: None,
+	};
 	for rel in files {
 		for record in &store.get(rel).records {
 			// a tag points to the script by its file, or, when the file is missing or is served from another (`x.js` from
@@ -60,11 +73,11 @@ pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -
 							.is_some_and(|web| format!("{web_root}{web}") == script))
 			});
 			if points_to_it {
-				if note.is_none() {
-					note.clone_from(&record.route_note);
+				if found.note.is_none() {
+					found.note.clone_from(&record.route_note);
 				}
-				loader_files.insert(rel.clone());
-				loaders.push(json!({
+				found.files.insert(rel.clone());
+				found.places.push(json!({
 					"file": rel, "line": record.line, "route": record.route, "kind": record.kind,
 					"site_scope": record.site_scope, "class": record.class,
 				}));
@@ -72,29 +85,59 @@ pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -
 		}
 	}
 	// `<script><?php include 'x.js'; ?></script>`: the file is part of the page through an include statement
-	for found in index.includers_of(&format!("{root}/{script}")) {
-		let rel = found
+	for included in index.includers_of(&format!("{root}/{script}")) {
+		let rel = included
 			.src
 			.strip_prefix(&format!("{root}/"))
-			.unwrap_or(&found.src);
-		loader_files.insert(rel.to_owned());
-		loaders.push(json!({
-			"file": rel, "line": found.inc.line + 1, "route": "php_include", "kind": "script",
-			"label": found.label.as_str(),
+			.unwrap_or(&included.src);
+		found.files.insert(rel.to_owned());
+		found.places.push(json!({
+			"file": rel, "line": included.inc.line + 1, "route": "php_include", "kind": "script",
+			"label": included.label.as_str(),
 		}));
 	}
+	found
+}
+
+/// Who loads a repository-relative script, and the pages those places belong to.
+#[must_use]
+pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -> Value {
+	let root = &store.cfg().root;
+	let loaders = find_loaders(store, index, files, script);
 	let mut reach = ReachCache::new(index);
 	let mut entries: BTreeSet<String> = BTreeSet::new();
-	for file in &loader_files {
+	for file in &loaders.files {
 		entries.extend(reach.entries(file));
 	}
 	json!({
 		"script": script,
 		"exists": Path::new(&format!("{root}/{script}")).is_file(),
-		"note": note,
-		"loaders": loaders,
+		"note": loaders.note,
+		"loaders": loaders.places,
 		"pages": {"count": entries.len(), "entries": entries.iter().take(MAX_PAGES).collect::<Vec<_>>()},
 	})
+}
+
+/// The entry points (pages) a repository-relative file belongs to.
+///
+/// Those above a template or PHP file, and, for a script, those of the files that load it. A file that nothing includes is its
+/// own entry point. `files` are the files to look in for a script.
+#[must_use]
+pub fn entries_of(store: &Store, index: &Index, files: &[String], rel: &str) -> Vec<String> {
+	let sources: BTreeSet<String> = if is_javascript(rel) {
+		find_loaders(store, index, files, rel).files
+	} else {
+		BTreeSet::from([rel.to_owned()])
+	};
+	let mut reach = ReachCache::new(index);
+	let mut entries = BTreeSet::new();
+	for source in sources {
+		if reach.reach(&source).pages == 0 {
+			entries.insert(source.clone());
+		}
+		entries.extend(reach.entries(&source));
+	}
+	entries.into_iter().take(MAX_PAGES).collect()
 }
 
 /// The scripts of one page (see `PageCache::page_set`).
@@ -199,6 +242,30 @@ mod tests {
 		let found = who_loads(&store, &index, &files, "js/dyn.js");
 		assert_eq!(found["exists"], false);
 		assert_eq!(found["loaders"][0]["file"], "page.tpl", "{found}");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn the_pages_of_a_file_and_of_a_script() {
+		let (dir, store, index) = fixture("query-entries");
+		let files: Vec<String> = ["a.php", "b.php", "part.tpl"]
+			.iter()
+			.map(|f| (*f).to_owned())
+			.collect();
+		assert_eq!(
+			entries_of(&store, &index, &files, "part.tpl"),
+			["a.php", "b.php"]
+		);
+		assert_eq!(entries_of(&store, &index, &files, "a.php"), ["a.php"]);
+		// a script: the pages of the files that load it
+		assert_eq!(
+			entries_of(&store, &index, &files, "js/lib.js"),
+			["a.php", "b.php"]
+		);
+		assert_eq!(
+			entries_of(&store, &index, &files, "js/inc.js"),
+			["a.php", "b.php"]
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

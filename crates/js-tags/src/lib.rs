@@ -20,7 +20,7 @@ use tree_sitter::{Language, Node, Parser, Tree};
 pub use config::{Config, Rule};
 pub use include_index::Index;
 pub use page::{PageCache, PageSet};
-pub use query::{file_tags, page_scripts, who_loads};
+pub use query::{entries_of, file_tags, page_scripts, who_loads};
 pub use reach::{Reach, ReachCache};
 pub use resolve::Reason;
 use resolve::{Src, classify, resolve};

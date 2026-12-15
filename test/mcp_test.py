@@ -96,5 +96,9 @@ assert not err and 'exact     main.php:2' in t, t
 p.stdin.close(); p.wait(timeout=10)
 subprocess.run([BIN, 'help'], check=True, stdout=subprocess.DEVNULL)
 os.environ.update(env)
-import daemon_client as c; c.call('shutdown')
+import daemon_client as c
+# the pages a file belongs to (the proxy of the JavaScript language server asks for them)
+r = c.call('js_entries', {'path': os.path.join(repo, 'head.tpl')}); assert r['entries'] == ['index.php'], r
+r = c.call('js_entries', {'path': os.path.join(repo, 'js/lib.js')}); assert r['entries'] == ['index.php'], r
+c.call('shutdown')
 print('OK')

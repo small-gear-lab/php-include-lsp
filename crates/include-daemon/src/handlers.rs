@@ -223,7 +223,12 @@ impl Daemon {
 		let text = |key: &str| p.get(key).and_then(Value::as_str);
 		let number = |key: &str| p.get(key).and_then(Value::as_u64);
 		repo.ensure_scanned(path); // while the index is being built: this file's own edges are there at once
-		if method == "who_loads_js" {
+		if method == "who_loads_js"
+			|| (method == "js_entries"
+				&& std::path::Path::new(&path)
+					.extension()
+					.is_some_and(|e| e.eq_ignore_ascii_case("js")))
+		{
 			repo.warm_js(); // every file is needed (not under the lock of the index: the warm-up takes it too)
 		}
 		let rel = path
@@ -281,6 +286,10 @@ impl Daemon {
 				js_tags::who_loads(&repo.js, &index, &files, &rel)
 			}
 			"page_scripts" => js_tags::page_scripts(&repo.js, &index, &rel),
+			"js_entries" => {
+				let files = Repo::js_files(&index, &repo.root);
+				json!({"entries": js_tags::entries_of(&repo.js, &index, &files, &rel)})
+			}
 			other => return fail("unknown_method", format!("unknown method {other}")),
 		};
 		let meta = repo.meta();
