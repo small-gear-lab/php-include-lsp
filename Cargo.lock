@@ -510,6 +510,7 @@ dependencies = [
 name = "js-tags"
 version = "0.1.0"
 dependencies = [
+ "include-index",
  "include-resolver",
  "serde_json",
  "tree-sitter",

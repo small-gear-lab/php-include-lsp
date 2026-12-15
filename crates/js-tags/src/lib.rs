@@ -3,6 +3,7 @@
 //! The index holds static facts of the current tree only. It knows nothing about git history.
 
 mod config;
+mod reach;
 mod resolve;
 mod tag;
 mod template;
@@ -13,6 +14,8 @@ use serde_json::{Value, json};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 pub use config::{Config, Rule};
+pub use include_index::Index;
+pub use reach::{Reach, ReachCache};
 use resolve::{Src, classify, resolve};
 use tag::{Hit, Kind, scan_document_write, scan_tags};
 use template::{Template, eval_expr, html_template};
@@ -48,6 +51,8 @@ pub struct Record {
 	pub is_async: bool,
 	pub defer: bool,
 	pub inline: Option<Inline>,
+	/// the pages the file of the tag belongs to; filled in by the caller (see `ReachCache`)
+	pub reach: Option<Reach>,
 }
 
 #[derive(Debug)]
@@ -99,7 +104,9 @@ impl Record {
 				"bytes": i.bytes, "has_php": i.has_php, "php_exprs": i.php_exprs,
 			})),
 			"emitted_by": Value::Null,
-			"reach": Value::Null,
+			"reach": self.reach.as_ref().map(|r| json!({
+				"pages": r.pages, "fuzzy_pages": r.fuzzy_pages, "entries": r.entries,
+			})),
 		})
 	}
 }
@@ -203,6 +210,7 @@ fn records_of(
 			is_async: hit.has_attr("async"),
 			defer: hit.has_attr("defer"),
 			inline: None,
+			reach: None,
 		};
 		if hit.kind == Kind::Link {
 			record.kind = "link";
@@ -383,6 +391,7 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 		is_async: false,
 		defer: false,
 		inline: None,
+		reach: None,
 	}
 }
 

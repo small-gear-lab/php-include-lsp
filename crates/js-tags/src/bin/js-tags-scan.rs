@@ -1,4 +1,5 @@
-//! `js-tags-scan [--root DIR] [FILE ...]`: one JSON object per tag site (see docs/js-tags.md).
+//! `js-tags-scan [--root DIR] [--no-reach] [FILE ...]`: one JSON object per tag site (see docs/js-tags.md).
+//! `reach` needs the include index of the repository, which takes a few seconds to build: `--no-reach` leaves it out.
 //! Without FILE it reads the `*.php` and `*.tpl` files `git ls-files` lists in DIR.
 
 use std::{
@@ -11,9 +12,12 @@ fn main() {
 	let mut args = std::env::args().skip(1);
 	let mut root = PathBuf::from(".");
 	let mut files: Vec<String> = Vec::new();
+	let mut with_reach = true;
 	while let Some(arg) = args.next() {
 		if arg == "--root" {
 			root = PathBuf::from(args.next().expect("--root needs a directory"));
+		} else if arg == "--no-reach" {
+			with_reach = false;
 		} else {
 			files.push(arg);
 		}
@@ -45,6 +49,11 @@ fn main() {
 			.map(str::to_owned)
 			.collect();
 	}
+	let mut index = js_tags::Index::new(&cfg.root);
+	if with_reach {
+		index.build();
+	}
+	let mut reach = with_reach.then(|| js_tags::ReachCache::new(&index));
 	let stdout = std::io::stdout();
 	let mut out = stdout.lock();
 	for file in files {
@@ -59,7 +68,16 @@ fn main() {
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
 		let mut last_line = 0;
 		let mut ordinal = 0;
-		for record in js_tags::scan_file(&cfg, &rel) {
+		let mut records = js_tags::scan_file(&cfg, &rel);
+		if let Some(cache) = reach.as_mut()
+			&& !records.is_empty()
+		{
+			let pages = cache.reach(&rel);
+			for record in &mut records {
+				record.reach = Some(pages.clone());
+			}
+		}
+		for record in records {
 			ordinal = if record.line == last_line {
 				ordinal + 1
 			} else {

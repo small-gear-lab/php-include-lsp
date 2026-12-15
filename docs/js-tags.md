@@ -28,7 +28,7 @@ running `git log -S'<search key>'` on the output (see "Using it with git").
   "attrs": {"type": "text/javascript", "async": false, "defer": false},
   "inline": null,
   "emitted_by": {"file": "tpl/tpl/header.tpl", "line": 253},
-  "reach": {"pages": 312, "entries": ["mansion/id/index.php"]}
+  "reach": {"pages": 312, "fuzzy_pages": 0, "entries": ["mansion/id/index.php"]}
 }
 ```
 
@@ -112,8 +112,21 @@ The body itself is not part of the record: position and size only. (First versio
 
 ### `reach`
 
-Number of entry points (pages) from which `emitted_by.file` is reachable through includes, and some of them.
-`entries` may be omitted when the list is long; `pages` is always present.
+The pages the file of the tag (`site.file`) belongs to. A page is an entry point: a file that nothing includes. The include graph
+is read backwards from the tag's file up to those entry points (the include index of the repository is built for this).
+
+| field | meaning |
+|---|---|
+| `pages` | entry points reached through exact and candidate edges |
+| `fuzzy_pages` | further entry points reached only when fuzzy edges (includes with variables whose pattern matches) are followed too |
+| `entries` | the first 10 of the `pages` entry points by name, repository-relative |
+
+- `pages: 0` with `fuzzy_pages > 0`: the file is included only through variable includes, so the pages are probable, not certain.
+- `pages: 0` and `fuzzy_pages: 0` means no page was found at all (an include cycle, or a file nothing reaches).
+- An include whose pattern matches its own file is not an includer (it would hide the page that holds it).
+- `reach` is `null` with `--no-reach`.
+- It is about the file where the tag is written. For `header_js_array` that is the file that pushes, not the template that prints
+  the array (`emitted_by`, not done yet).
 
 ## Settings (mapping file)
 
@@ -157,7 +170,7 @@ the record is `candidate`, and `route_note` says so.
 ## Status of the first version
 
 Done: `header_js_array`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
-`document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above.
+`document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above, `reach`.
 
 Notes:
 - The PHP and HTML parts of a file are told apart by the syntax tree (tree-sitter-php), so a `?>` inside a PHP string or comment (`/* ... ?> ... */`) does not end the block. A file whose tree has errors falls back to a plain scan for `<?php` and `?>`.
@@ -171,12 +184,13 @@ Known gaps found by review (not fixed yet):
 - the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
 
 Not yet:
-- `reach` and `emitted_by` are always `null` (they need the include index).
+- `emitted_by` is always `null` (the template that prints `$_header['js']` is not looked for yet).
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
 - tags that PHP `echo`es as a string outside `$_header['js']`, and `$_header['style']` pushes.
 - the body of an inline script is not parsed (position and size only).
 
-Run: `js-tags-scan --root <repository>` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`).
+Run: `js-tags-scan --root <repository> [--no-reach]` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`). Building the
+include index for `reach` takes most of the time (about 11 s for mansion-review.jp); `--no-reach` skips it (about 4 s).
 
 ## Using it with git
 
