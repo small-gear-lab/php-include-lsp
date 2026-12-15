@@ -2,7 +2,7 @@
 
 use std::{
 	sync::{
-		Arc, RwLock,
+		Arc, Mutex, RwLock,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 		mpsc,
 	},
@@ -11,6 +11,7 @@ use std::{
 };
 
 use include_index::{Index, Scan};
+use js_tags::{Config, Store};
 use serde_json::{Value, json};
 
 /// How many scanned files are put into the index under one write lock.
@@ -24,6 +25,11 @@ pub struct Repo {
 	ready: AtomicBool,
 	parsed: AtomicUsize,
 	warm: AtomicBool,
+	/// what is read from the files for the questions about script tags (`js_tags`, `who_loads_js`, `page_scripts`)
+	pub js: Store,
+	js_warm: AtomicBool,
+	/// held while every file is read into `js`, so that two requests do not read the repository twice
+	js_lock: Mutex<()>,
 }
 
 impl Repo {
@@ -37,6 +43,14 @@ impl Repo {
 			ready: AtomicBool::new(false),
 			parsed: AtomicUsize::new(0),
 			warm: AtomicBool::new(false),
+			js: Store::new(
+				Config::load(&format!("{root}/x")).unwrap_or_else(|| Config {
+					root: root.to_owned(),
+					..Config::default()
+				}),
+			),
+			js_warm: AtomicBool::new(false),
+			js_lock: Mutex::new(()),
 		});
 		let worker = Arc::clone(&repo);
 		thread::spawn(move || worker.build());
@@ -70,7 +84,48 @@ impl Repo {
 			"provisional": !self.is_ready(),
 			"progress": { "done": done, "total": total },
 			"warm": self.is_warm(),
+			"js_warm": self.js_warm.load(Ordering::SeqCst),
 		})
+	}
+
+	/// The repository-relative PHP files and templates of the index.
+	pub fn js_files(index: &Index, root: &str) -> Vec<String> {
+		let prefix = format!("{root}/");
+		index
+			.files_by_size()
+			.iter()
+			.filter_map(|path| path.strip_prefix(&prefix))
+			.map(str::to_owned)
+			.collect()
+	}
+
+	/// Read every file of the repository into `js` (once; a request that needs it waits for the one that is doing it).
+	pub fn warm_js(&self) {
+		let _held = self.js_lock.lock().unwrap();
+		if self.js_warm.load(Ordering::SeqCst) {
+			return;
+		}
+		let started = Instant::now();
+		let files = Self::js_files(&self.index.read().unwrap(), &self.root);
+		let next = AtomicUsize::new(0);
+		thread::scope(|scope| {
+			for _ in 0..Self::threads() {
+				let (files, next) = (&files, &next);
+				scope.spawn(move || {
+					loop {
+						let i = next.fetch_add(1, Ordering::Relaxed);
+						let Some(rel) = files.get(i) else { break };
+						self.js.get(rel);
+					}
+				});
+			}
+		});
+		self.js_warm.store(true, Ordering::SeqCst);
+		eprintln!(
+			"daemon: {}: script tags read in {:?}",
+			self.root,
+			started.elapsed()
+		);
 	}
 
 	pub fn progress(&self) -> Value {
@@ -185,5 +240,6 @@ impl Repo {
 			self.root,
 			started.elapsed()
 		);
+		self.warm_js();
 	}
 }

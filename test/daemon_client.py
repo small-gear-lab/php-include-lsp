@@ -5,7 +5,7 @@ result with the `meta` of the reply under the key "meta": {"root", "state": "ind
 `meta["provisional"]` is true while the index is still being built: the answer is made of the files read so far."""
 import json, os, socket, subprocess, threading, time
 
-PROTOCOL = 1  # the shape of the requests and replies; the daemon reports its own in `ping`
+PROTOCOL = 2  # the shape of the requests and replies; the daemon reports its own in `ping`
 _HERE = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.path.normpath(os.path.join(_HERE, '..', 'target', 'release', 'php-include-daemon'))
 _lock = threading.Lock()

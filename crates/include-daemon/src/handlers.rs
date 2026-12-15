@@ -223,6 +223,13 @@ impl Daemon {
 		let text = |key: &str| p.get(key).and_then(Value::as_str);
 		let number = |key: &str| p.get(key).and_then(Value::as_u64);
 		repo.ensure_scanned(path); // while the index is being built: this file's own edges are there at once
+		if method == "who_loads_js" {
+			repo.warm_js(); // every file is needed (not under the lock of the index: the warm-up takes it too)
+		}
+		let rel = path
+			.strip_prefix(&format!("{}/", repo.root))
+			.unwrap_or(path)
+			.to_owned();
 		let index = repo.index.read().unwrap();
 		let result = match method {
 			"includers" => {
@@ -268,6 +275,12 @@ impl Daemon {
 				let (down, up) = index.tree(path, depth, 30, 300);
 				json!({"tree": {"includes": node_json(&down), "included_by": node_json(&up)}})
 			}
+			"js_tags" => js_tags::file_tags(&repo.js, &index, &rel),
+			"who_loads_js" => {
+				let files = Repo::js_files(&index, &repo.root);
+				js_tags::who_loads(&repo.js, &index, &files, &rel)
+			}
+			"page_scripts" => js_tags::page_scripts(&repo.js, &index, &rel),
 			other => return fail("unknown_method", format!("unknown method {other}")),
 		};
 		let meta = repo.meta();

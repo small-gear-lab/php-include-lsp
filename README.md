@@ -313,6 +313,19 @@ absolute or relative to the working directory):
   and the contexts that could not be analysed. It does not replace `variable_origin`, which answers "where does it come from"
   from the first definition it finds
 - `include_tree(file, depth)`: what a file includes and what includes it, as trees (depth 2 by default, at most 5)
+- `js_tags(file)`: the `<script>` and `<link>` tags written in a template or PHP file: the line, how the tag gets into the page
+  (`route`), where it loads from, who wrote it (`in-house` / `library` / `third-party`, by the `jsClasses` of the mapping file), whether
+  the file exists (`target_status`), and the pages the file belongs to (`reach`). Inline scripts are listed with their size and their
+  PHP expressions
+- `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those pushed onto `$_header['js']`),
+  the PHP includes that put it into an inline script, and the pages they belong to. A script that does not exist is found by the URL
+  of the tags (`x.js` that is served from `x.php`)
+- `page_scripts(file)`: the scripts of one page: for an entry point, the scripts loaded by everything it includes and the files that
+  have inline scripts or event attributes (the set a JavaScript symbol of the page is resolved in)
+
+The script tags are read from the files by `js-tags` (see [docs/js-tags.md](docs/js-tags.md)): once for the whole repository when the
+index is ready, then again only for a file that changed. They are facts of the current tree; the history of a tag is a question for
+`git log -S` on its `search_keys`.
 
 A tool call waits up to 20 seconds (`PHP_INCLUDE_LSP_READY_WAIT`) for the index of the file's repository. If the index is still being
 built the answer is **provisional**: it is made of the files read so far and ends with a note that says how many. A file without a

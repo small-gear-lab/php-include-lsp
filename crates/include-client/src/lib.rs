@@ -20,7 +20,7 @@ use tokio::{
 };
 
 /// The shape of the requests and replies. The daemon reports its own in `ping`; a client replaces a daemon that has another.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// `$XDG_RUNTIME_DIR/php-include-lsp` (or `/tmp/php-include-lsp-<uid>-run/php-include-lsp`), created with mode 0700.
 #[must_use]

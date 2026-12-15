@@ -282,6 +282,211 @@ fn coverage_text(root: &str, where_: &str, name: &str, result: &Value) -> String
 	out.join("\n")
 }
 
+/// How many tags and loaders the text of an answer lists, and how many pages.
+const LISTED: usize = 60;
+const PAGES_SHOWN: usize = 8;
+
+fn page_list(reach: &Value) -> String {
+	let pages = reach["pages"].as_u64().unwrap_or(0);
+	let fuzzy = reach["fuzzy_pages"].as_u64().unwrap_or(0);
+	let entries: Vec<&str> = reach["entries"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.take(PAGES_SHOWN)
+		.collect();
+	let mut text = format!("{pages} page(s)");
+	if fuzzy > 0 {
+		let _ = write!(
+			text,
+			" (+{fuzzy} more only through includes with variables)"
+		);
+	}
+	if !entries.is_empty() {
+		let _ = write!(text, ": {}", entries.join(", "));
+		if usize::try_from(pages).unwrap_or(0) > entries.len() {
+			text.push_str(", ...");
+		}
+	}
+	text
+}
+
+/// What a tag loads (the URL and the file it resolves to), or the size and the PHP expressions of an inline script.
+fn tag_what(tag: &Value) -> String {
+	if let Some(src) = tag["src"].as_object() {
+		let shown = src
+			.get("resolved")
+			.and_then(Value::as_str)
+			.or_else(|| src.get("raw").and_then(Value::as_str))
+			.unwrap_or("");
+		let local = src
+			.get("local_path")
+			.and_then(Value::as_str)
+			.map_or_else(String::new, |p| format!(" -> {p}"));
+		return format!(
+			"{shown}{local} ({})",
+			src.get("confidence").and_then(Value::as_str).unwrap_or("")
+		);
+	}
+	if let Some(inline) = tag["inline"].as_object() {
+		let exprs: Vec<&str> = inline
+			.get("php_exprs")
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+			.filter_map(Value::as_str)
+			.take(3)
+			.collect();
+		let php = if exprs.is_empty() {
+			String::new()
+		} else {
+			format!(", PHP: {}", exprs.join("; "))
+		};
+		return format!(
+			"inline, {} bytes{php}",
+			inline.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+		);
+	}
+	String::new()
+}
+
+/// The text of a `js_tags` answer: one line for each tag of the file.
+fn tags_text(file: &str, result: &Value) -> String {
+	let tags = result["tags"].as_array().cloned().unwrap_or_default();
+	if tags.is_empty() {
+		return format!("No script or link tags are written in {file}.");
+	}
+	let mut out = vec![format!(
+		"{} tag(s) in {file}; the file belongs to {}.",
+		tags.len(),
+		page_list(&tags[0]["reach"])
+	)];
+	for tag in tags.iter().take(LISTED) {
+		let scope = if tag["site_scope"] == "sample" {
+			" sample"
+		} else {
+			""
+		};
+		let what = tag_what(tag);
+		let note = tag["route_note"]
+			.as_str()
+			.map_or_else(String::new, |n| format!("  [{n}]"));
+		out.push(format!(
+			"  L{:<5} {:<19} {}{scope} / {:<10} {what}{note}",
+			tag["site"]["line"].as_u64().unwrap_or(0),
+			tag["route"].as_str().unwrap_or(""),
+			tag["class"].as_str().unwrap_or(""),
+			tag["target_status"].as_str().unwrap_or(""),
+		));
+	}
+	if tags.len() > LISTED {
+		out.push(format!("  ... {} more", tags.len() - LISTED));
+	}
+	out.join("\n")
+}
+
+/// The text of a `who_loads_js` answer.
+fn loaders_text(result: &Value) -> String {
+	let script = result["script"].as_str().unwrap_or("");
+	let loaders = result["loaders"].as_array().cloned().unwrap_or_default();
+	let pages = &result["pages"];
+	let exists = if result["exists"].as_bool().unwrap_or(false) {
+		String::new()
+	} else {
+		result["note"].as_str().map_or_else(
+			|| " (this file does not exist in the repository)".to_owned(),
+			|note| format!(" ({note})"),
+		)
+	};
+	if loaders.is_empty() {
+		return format!(
+			"Nothing loads {script}{exists}: no script tag points to it and no PHP include puts it into a page."
+		);
+	}
+	let entries: Vec<&str> = pages["entries"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.take(PAGES_SHOWN)
+		.collect();
+	let mut out = vec![format!(
+		"{script}{exists} is loaded from {} place(s), on {} page(s){}:",
+		loaders.len(),
+		pages["count"].as_u64().unwrap_or(0),
+		if entries.is_empty() {
+			String::new()
+		} else {
+			format!(": {}", entries.join(", "))
+		}
+	)];
+	for loader in loaders.iter().take(LISTED) {
+		let class = loader["class"]
+			.as_str()
+			.or_else(|| loader["label"].as_str())
+			.unwrap_or("");
+		let scope = if loader["site_scope"] == "sample" {
+			" sample"
+		} else {
+			""
+		};
+		out.push(format!(
+			"  {}:{}  {} ({class}{scope})",
+			loader["file"].as_str().unwrap_or(""),
+			loader["line"].as_u64().unwrap_or(0),
+			loader["route"].as_str().unwrap_or(""),
+		));
+	}
+	if loaders.len() > LISTED {
+		out.push(format!("  ... {} more", loaders.len() - LISTED));
+	}
+	if usize::try_from(pages["count"].as_u64().unwrap_or(0)).unwrap_or(0) > entries.len() {
+		out.push(format!("(only the first {PAGES_SHOWN} pages are listed)"));
+	}
+	out.join("\n")
+}
+
+/// The text of a `page_scripts` answer.
+fn page_text(result: &Value) -> String {
+	let list = |key: &str| -> Vec<String> {
+		result[key]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|v| v.as_str().map(|s| format!("  {s}")))
+			.collect()
+	};
+	let (scripts, templates) = (list("scripts"), list("templates"));
+	let mut out = vec![format!(
+		"Page {}: {} file(s) are included, {} script(s) are loaded, {} file(s) have inline scripts or event attributes.",
+		result["entry"].as_str().unwrap_or(""),
+		result["files"].as_u64().unwrap_or(0),
+		scripts.len(),
+		templates.len()
+	)];
+	out.push("Scripts:".to_owned());
+	out.extend(if scripts.is_empty() {
+		vec!["  (none)".to_owned()]
+	} else {
+		scripts
+	});
+	out.push("Files with inline scripts or event attributes:".to_owned());
+	out.extend(if templates.is_empty() {
+		vec!["  (none)".to_owned()]
+	} else {
+		templates
+	});
+	let skipped = result["fuzzy_skipped"].as_u64().unwrap_or(0);
+	if skipped > 0 {
+		out.push(format!(
+			"{skipped} include(s) with a variable were not followed, so the page may have more files."
+		));
+	}
+	out.push("Every include is followed, also those in the branches of an `if`: the page may get more scripts than it runs.".to_owned());
+	out.join("\n")
+}
+
 #[rmcp::tool_router(router = include_tool_router, vis = "pub(crate)")]
 impl IncludeServer {
 	#[rmcp::tool(
@@ -462,6 +667,58 @@ impl IncludeServer {
 			})
 			.await
 	}
+
+	#[rmcp::tool(
+		description = "The <script> and <link> tags written in a template or PHP file: where each is, how it gets into the page (route), where it loads from, who wrote it (in-house / library / third-party), whether the file exists (target_status), and the pages the file belongs to. Inline scripts are listed with their size and PHP expressions. Facts of the current tree only; no history."
+	)]
+	async fn js_tags(
+		&self,
+		Parameters(args): Parameters<FileArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self.ask("js_tags", json!({"path": path})).await?;
+				let root = reply.root().unwrap_or("").to_owned();
+				let text = tags_text(&rel(&root, &path), &reply.result);
+				Ok((text, reply))
+			})
+			.await
+	}
+
+	#[rmcp::tool(
+		description = "Who loads a JavaScript file: the script tags that point to it (also those pushed onto $_header['js']), the PHP includes that put it into an inline script, and the pages they belong to. The file must be in the repository."
+	)]
+	async fn who_loads_js(
+		&self,
+		Parameters(args): Parameters<FileArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self.ask("who_loads_js", json!({"path": path})).await?;
+				let text = loaders_text(&reply.result);
+				Ok((text, reply))
+			})
+			.await
+	}
+
+	#[rmcp::tool(
+		description = "The scripts of one page: for an entry point (a file that nothing includes), the scripts loaded by everything it includes, and the files that have inline scripts or event attributes. The globals of a legacy page are one scope, so this is the set of files a JavaScript symbol of the page is resolved in."
+	)]
+	async fn page_scripts(
+		&self,
+		Parameters(args): Parameters<FileArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self.ask("page_scripts", json!({"path": path})).await?;
+				let text = page_text(&reply.result);
+				Ok((text, reply))
+			})
+			.await
+	}
 }
 
 #[allow(
@@ -472,7 +729,7 @@ impl IncludeServer {
 impl ServerHandler for IncludeServer {
 	fn get_info(&self) -> ServerConfig {
 		ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-			.with_instructions("The reverse include index of PHP repositories: who includes a file, what an include points to, where a variable comes from through the include flow.")
+			.with_instructions("The reverse include index of PHP repositories: who includes a file, what an include points to, where a variable comes from through the include flow; and the script tags of the pages: what a file loads, who loads a script, the scripts of a page.")
 			.with_server_info(Implementation::new("php-include-lsp", env!("CARGO_PKG_VERSION")))
 	}
 }

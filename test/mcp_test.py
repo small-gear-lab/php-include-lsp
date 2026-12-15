@@ -16,6 +16,12 @@ w('main.php', "<?php\n$x = 1;\ninclude ROOT . '/part.php';\n")
 w('part.php', "<?php\necho $x;\ninclude ROOT . '/leaf.php';\n")
 w('leaf.php', "<?php\necho $x, $nope;\n")
 w('other.php', "<?php\ninclude ROOT . '/part.php';\n")   # includes part.php without setting $x
+# a page with script tags: index.php includes head.tpl, which loads js/lib.js and has an inline script
+os.makedirs(os.path.join(repo, 'js'))
+w('index.php', "<?php\ninclude ROOT . '/head.tpl';\n")
+w('head.tpl', "<script src=\"/js/lib.js\"></script>\n<script>var inline_value = 1;</script>\n<script src=\"/js/missing.js\"></script>\n")
+w('js/lib.js', "function lib() {}\n")
+w('js/unused.js', "function unused() {}\n")
 
 p = subprocess.Popen([BIN, 'mcp'], cwd=repo, env=env,
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -35,7 +41,7 @@ def tool(tool_name, **args):
     return r['isError'], r['content'][0]['text']
 
 assert hello()['result']['serverInfo']['name'] == 'php-include-lsp'
-assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['include_tree', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes']
+assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['include_tree', 'js_tags', 'page_scripts', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes', 'who_loads_js']
 err, t = tool('who_includes', file='part.php'); assert not err and 'exact     main.php:3' in t, t
 err, t = tool('resolve_include', file='main.php', line=3); assert not err and 'part.php' in t, t
 err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'exact include edges' in t, t
@@ -48,6 +54,16 @@ assert not err and 'not defined in any of the 2 analysed' in t and 'main.php:3 v
 err, t = tool('variable_coverage', file='main.php', line=2, name='nope')
 assert not err and 'nothing includes this file' in t, t
 err, t = tool('variable_coverage', file='leaf.php', line=0, name='x'); assert err and '1-based' in t, t
+# the script tags: what a file loads, who loads a script, the scripts of a page
+err, t = tool('js_tags', file='head.tpl')
+assert not err and '3 tag(s) in head.tpl' in t and '1 page(s): index.php' in t, t
+assert 'tpl_script_tag' in t and '-> js/lib.js' in t and 'exists' in t and 'inline_script' in t and 'missing' in t, t
+err, t = tool('js_tags', file='main.php'); assert not err and 'No script or link tags' in t, t
+err, t = tool('who_loads_js', file='js/lib.js')
+assert not err and 'is loaded from 1 place(s), on 1 page(s): index.php' in t and 'head.tpl:1' in t and 'tpl_script_tag' in t, t
+err, t = tool('who_loads_js', file='js/unused.js'); assert not err and 'Nothing loads js/unused.js' in t, t
+err, t = tool('page_scripts', file='index.php')
+assert not err and 'Page index.php' in t and '  js/lib.js' in t and '  head.tpl' in t and 'branches of an `if`' in t, t
 err, t = tool('include_tree', file='part.php', depth=2); assert 'leaf.php:3' in t and 'main.php:3' in t, t
 err, t = tool('who_includes', file='/etc/hostname'); assert err and 'intelephense-inject' in t, t
 err, t = tool('variable_origin', file='leaf.php', line=0, name='x'); assert err and '1-based' in t, t

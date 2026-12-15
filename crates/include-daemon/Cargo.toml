@@ -18,6 +18,7 @@ path = "src/main.rs"
 include-client = { path = "../include-client" }
 include-index = { path = "../include-index" }
 include-resolver = { path = "../include-resolver" }
+js-tags = { path = "../js-tags" }
 libc = "0.2"
 php-scope = { path = "../php-scope" }
 regex = "1"

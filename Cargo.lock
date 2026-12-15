@@ -402,6 +402,7 @@ dependencies = [
  "include-client",
  "include-index",
  "include-resolver",
+ "js-tags",
  "libc",
  "php-scope",
  "regex",
