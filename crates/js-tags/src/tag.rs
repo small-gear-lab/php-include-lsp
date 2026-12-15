@@ -44,23 +44,15 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
 		.is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-/// Read the tag that starts with the `<` at `at`.
-fn parse_tag(text: &str, at: usize) -> Option<Hit> {
+/// The attributes of a tag as read from the text: name and range of the value.
+type RawAttrs = Vec<(String, Option<Range<usize>>)>;
+
+/// The attributes of a tag, from the place after its name: (name in lower case, range of the value) and the offset after the `>`.
+/// A quoted value is the text between the quotes.
+fn read_attrs(text: &str, start: usize) -> Option<(RawAttrs, usize)> {
 	let bytes = text.as_bytes();
 	let len = bytes.len();
-	let rest = &text[at + 1..];
-	let (kind, name_len) = if starts_with_ci(rest, "script") {
-		(Kind::Script, 6)
-	} else if starts_with_ci(rest, "link") {
-		(Kind::Link, 4)
-	} else {
-		return None;
-	};
-	let mut i = at + 1 + name_len;
-	match bytes.get(i) {
-		Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => {}
-		_ => return None,
-	}
+	let mut i = start;
 	let mut attrs = Vec::new();
 	loop {
 		while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'\\') {
@@ -103,7 +95,7 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 			while j < len && bytes[j].is_ascii_whitespace() {
 				j += 1;
 			}
-			let value;
+			let value: Range<usize>;
 			if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
 				let quote = bytes[j];
 				let start = j + 1;
@@ -114,7 +106,7 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 				if k >= len {
 					return None;
 				}
-				value = text[start..k].to_owned();
+				value = start..k;
 				i = k + 1;
 			} else {
 				let start = j;
@@ -122,7 +114,7 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 				while k < len && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
 					k += 1;
 				}
-				value = text[start..k].to_owned();
+				value = start..k;
 				i = k;
 			}
 			attrs.push((name, Some(value)));
@@ -130,6 +122,32 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 			attrs.push((name, None));
 		}
 	}
+	Some((attrs, i))
+}
+
+/// Read the tag that starts with the `<` at `at`.
+fn parse_tag(text: &str, at: usize) -> Option<Hit> {
+	let bytes = text.as_bytes();
+	let len = bytes.len();
+	let rest = &text[at + 1..];
+	let (kind, name_len) = if starts_with_ci(rest, "script") {
+		(Kind::Script, 6)
+	} else if starts_with_ci(rest, "link") {
+		(Kind::Link, 4)
+	} else {
+		return None;
+	};
+	let mut i = at + 1 + name_len;
+	match bytes.get(i) {
+		Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => {}
+		_ => return None,
+	}
+	let (raw_attrs, end) = read_attrs(text, i)?;
+	i = end;
+	let attrs = raw_attrs
+		.into_iter()
+		.map(|(name, value)| (name, value.map(|r| text[r].to_owned())))
+		.collect();
 	let mut hit = Hit {
 		kind,
 		start: at,
@@ -249,4 +267,65 @@ mod tests {
 		assert_eq!(found.len(), 1);
 		assert_eq!(found[0].attr("src"), Some("/js/h.js"));
 	}
+}
+
+/// An attribute whose value is JavaScript: `on*="..."` or `href="javascript:..."`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeAttr {
+	pub name: String,
+	/// the code, as offsets in the text (for `href`, after `javascript:`)
+	pub code: Range<usize>,
+}
+
+/// The attributes that hold JavaScript, in order. The inside of an inline script and of a comment is not scanned.
+#[must_use]
+pub fn scan_code_attributes(text: &str) -> Vec<CodeAttr> {
+	let mut found = Vec::new();
+	let bytes = text.as_bytes();
+	let mut pos = 0;
+	while let Some(p) = text[pos..].find('<') {
+		let at = pos + p;
+		pos = at + 1;
+		if text[at..].starts_with("<!--") && !text[at..].starts_with("<!--[if") {
+			pos = text[at + 4..]
+				.find("-->")
+				.map_or(text.len(), |i| at + 4 + i + 3);
+			continue;
+		}
+		if !bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic) {
+			continue;
+		}
+		let name_end = text[at + 1..]
+			.find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+			.map_or(text.len(), |i| at + 1 + i);
+		let Some((attrs, end)) = read_attrs(text, name_end) else {
+			continue;
+		};
+		if text[at + 1..name_end].eq_ignore_ascii_case("script")
+			&& !attrs.iter().any(|(n, _)| n == "src")
+		{
+			// an inline script: its body is JavaScript of its own
+			let lower = text[end..].to_ascii_lowercase();
+			pos = lower.find("</script").map_or(text.len(), |i| end + i);
+			continue;
+		}
+		pos = end;
+		for (name, value) in attrs {
+			let Some(value) = value else { continue };
+			if name.len() > 2 && name.starts_with("on") {
+				found.push(CodeAttr { name, code: value });
+			} else if name == "href" {
+				let raw = &text[value.clone()];
+				let trimmed = raw.trim_start();
+				if starts_with_ci(trimmed, "javascript:") {
+					let skipped = raw.len() - trimmed.len() + "javascript:".len();
+					found.push(CodeAttr {
+						name,
+						code: value.start + skipped..value.end,
+					});
+				}
+			}
+		}
+	}
+	found
 }

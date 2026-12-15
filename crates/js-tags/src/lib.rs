@@ -3,6 +3,7 @@
 //! The index holds static facts of the current tree only. It knows nothing about git history.
 
 mod config;
+mod page;
 mod reach;
 mod resolve;
 mod tag;
@@ -15,9 +16,10 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 pub use config::{Config, Rule};
 pub use include_index::Index;
+pub use page::{PageCache, PageSet};
 pub use reach::{Reach, ReachCache};
 use resolve::{Src, classify, resolve};
-use tag::{Hit, Kind, scan_document_write, scan_tags};
+use tag::{Hit, Kind, scan_code_attributes, scan_document_write, scan_tags};
 pub use template::Island;
 use template::{Template, eval_expr, html_template};
 
@@ -440,43 +442,71 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 	out
 }
 
-/// An inline `<script>` of a file, as byte ranges of the source.
+/// Where a piece of JavaScript of a template is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+	/// the body of `<script>` without `src`
+	Inline,
+	/// the value of `onclick="..."` and the like; HTML entities (`&quot;`) are not decoded in the range
+	EventAttribute,
+	/// the code of `href="javascript:..."`
+	JavascriptUrl,
+}
+
+/// A piece of JavaScript of a file, as byte ranges of the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineScript {
-	/// what is between `<script ...>` and `</script>`
+	pub kind: ScriptKind,
+	/// the code: between `<script ...>` and `</script>`, the value of the attribute, the code after `javascript:`
 	pub body: Range<usize>,
 	/// the PHP islands in the body, in order
 	pub islands: Vec<Island>,
 }
 
-/// The inline scripts of a `.tpl` / `.php` file (`<script>` without `src`), in order.
-/// The body of a script that is only written by a PHP string (`$_header['js'][] = '<script>...'`) is not found here.
+/// The inline scripts and the event attributes of a `.tpl` / `.php` file, in order of their place.
+/// What is only written by a PHP string (`$_header['js'][] = '<script>...'`) is not found here.
 #[must_use]
 pub fn inline_scripts(src: &str) -> Vec<InlineScript> {
-	if !src.to_ascii_lowercase().contains("<script") {
+	let lower = src.to_ascii_lowercase();
+	if !(lower.contains("<script") || lower.contains(" on") || lower.contains("javascript:")) {
 		return Vec::new();
 	}
 	let tree = parse_php(src);
 	let tpl = html_template(src, tree.as_ref());
-	let mut scripts = Vec::new();
-	for hit in scan_tags(&tpl.text) {
-		let Some(body) = hit.body else { continue };
-		let islands = tpl.text[body.clone()]
+	let islands_in = |range: &Range<usize>| -> Vec<Island> {
+		tpl.text[range.clone()]
 			.match_indices(template::OPEN)
 			.filter_map(|(at, _)| {
-				let number: String = tpl.text[body.start + at + 1..]
+				let number: String = tpl.text[range.start + at + 1..]
 					.chars()
 					.take_while(|&c| c != template::CLOSE)
 					.collect();
 				number.parse::<usize>().ok()
 			})
 			.filter_map(|i| tpl.islands.get(i).cloned())
-			.collect();
+			.collect()
+	};
+	let mut scripts = Vec::new();
+	for hit in scan_tags(&tpl.text) {
+		let Some(body) = hit.body else { continue };
 		scripts.push(InlineScript {
+			kind: ScriptKind::Inline,
+			islands: islands_in(&body),
 			body: tpl.source_offset(body.start)..tpl.source_offset(body.end),
-			islands,
 		});
 	}
+	for attr in scan_code_attributes(&tpl.text) {
+		scripts.push(InlineScript {
+			kind: if attr.name == "href" {
+				ScriptKind::JavascriptUrl
+			} else {
+				ScriptKind::EventAttribute
+			},
+			islands: islands_in(&attr.code),
+			body: tpl.source_offset(attr.code.start)..tpl.source_offset(attr.code.end),
+		});
+	}
+	scripts.sort_by_key(|s| s.body.start);
 	scripts
 }
 
@@ -485,10 +515,31 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn event_attributes_and_javascript_urls_are_scripts_too() {
+		let src = "<a href=\"javascript:go(<?php echo $id; ?>);\" onclick=\"show('x'); return false;\" class=\"c\">y</a>\n<script>var a;</script>\n<input onchange='f(&quot;z&quot;)'>";
+		let scripts = inline_scripts(src);
+		let found: Vec<(ScriptKind, &str)> = scripts
+			.iter()
+			.map(|s| (s.kind, &src[s.body.clone()]))
+			.collect();
+		assert_eq!(
+			found,
+			[
+				(ScriptKind::JavascriptUrl, "go(<?php echo $id; ?>);"),
+				(ScriptKind::EventAttribute, "show('x'); return false;"),
+				(ScriptKind::Inline, "var a;"),
+				(ScriptKind::EventAttribute, "f(&quot;z&quot;)"),
+			]
+		);
+		assert_eq!(scripts[0].islands.len(), 1);
+	}
+
+	#[test]
 	fn inline_scripts_are_found_with_their_php_islands() {
 		let src = "<p>x</p>\n<script type=\"text/javascript\">\nvar a = <?php echo json_encode($x); ?>;\n<?php if ($y) { ?>b();<?php } ?>\n</script>\n<script src=\"/a.js\"></script>";
 		let scripts = inline_scripts(src);
 		assert_eq!(scripts.len(), 1);
+		assert_eq!(scripts[0].kind, ScriptKind::Inline);
 		let body = &src[scripts[0].body.clone()];
 		assert!(body.starts_with("\nvar a = <?php"), "{body:?}");
 		assert!(body.ends_with("<?php } ?>\n"), "{body:?}");

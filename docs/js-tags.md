@@ -189,9 +189,13 @@ Not yet:
 - tags that PHP `echo`es as a string outside `$_header['js']`, and `$_header['style']` pushes.
 - the body of an inline script is not parsed (position and size only).
 
-Library: besides the index, `js_tags::inline_scripts(src)` returns the inline scripts of a file as byte ranges of the source (the body and the
-PHP islands in it, with whether each island prints something). `js-lsp-proxy` builds its virtual documents from it
-(see docs/js-lsp-proxy.md).
+Library: besides the index,
+- `js_tags::inline_scripts(src)` returns the JavaScript of a file as byte ranges of the source: the bodies of inline scripts, the values
+  of event attributes (`onclick="..."`) and the code of `href="javascript:..."`, each with its PHP islands and whether an island
+  prints something. `js-lsp-proxy` builds its virtual documents from it (see docs/js-lsp-proxy.md).
+- `js_tags::PageCache::page_set(entry)` returns the scripts of one page: the scripts that the files it includes load, the scripts that
+  PHP includes into an inline script (`<script><?php include 'x.js'; ?></script>`), and the files that have inline code. The order is not
+  kept (the globals of a page are one scope); includes with a variable are counted, not followed.
 
 Run: `js-tags-scan --root <repository> [--no-reach]` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`). Building the
 include index for `reach` takes most of the time (about 11 s for mansion-review.jp); `--no-reach` skips it (about 4 s).
