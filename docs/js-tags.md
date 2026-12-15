@@ -211,6 +211,37 @@ and any other is `unknown` (`no_rule`).
 A missing `x.js` is looked up as `x.js.php`, `x.php`, `x.js.tpl` (a RewriteRule may serve it). If one exists it becomes `local_path`,
 the record is `candidate`, and `route_note` says so.
 
+## Suggested settings (`--suggest`)
+
+The settings above are facts about one repository, and finding them by hand is the longest part of using the tool on a new one.
+`js-tags-scan --root <repository> --suggest` reads the tags with the settings that are there (none is needed) and prints one JSON object:
+
+```json
+{
+  "settings": { "jsPushArrays": ["$tags"], "jsVars": { "$_u['cdn']": null }, "jsProxyPrefixes": ["blog/"], "jsVendorPaths": ["app/libs/"], "jsHtaccess": ["web/.htaccess", "web/blog/.htaccess"], "jsClasses": [{ "name": "ad.example", "host": "ad.example", "class": null }] },
+  "evidence": { "jsVars": [{ "value": "$_u['cdn']", "count": 2, "places": [{ "file": "a.tpl", "line": 3 }] }] },
+  "product_targets": { "exists": 912, "missing": 25, "external": 203 }
+}
+```
+
+`settings` can be pasted into the mapping file, and is only a list of what to look at: a value that only a person knows is `null`
+(`jsVars` value, `jsClasses[].class`), and the settings reader skips it, so pasting changes nothing until it is filled in. `evidence`
+gives for every key the values with their count (the top 20) and up to three places. Only product tags (`site_scope: "product"`) are
+counted, except for the two directory keys.
+
+| key | what is suggested | how |
+|---|---|---|
+| `jsPushArrays` | arrays that two or more tags are pushed onto (`push_target`) that the settings do not name | counted from the records |
+| `jsVars` | the variables of a URL that have no value (`target_reason: unknown_variable`) | counted from the records; a call such as `Finder::path('x')` is not a variable and is under `evidence.unresolved_calls` |
+| `jsProxyPrefixes` | a directory (one or two deep) of the site where two or more files are missing and no file exists | counted from the records |
+| `jsVendorPaths` | the directory of a tag file that is called `vendor`, `vendors`, `lib`, `libs`, `third_party`, `thirdparty`, `3rdparty`, `node_modules`, `external` or `bower_components` | by the name of the directory |
+| `jsSamplePaths` | the directory of a tag file whose name starts with `sample`, `_sample`, `demo` or `example` | by the name of the directory |
+| `jsHtaccess` | the `.htaccess` files with a `RewriteRule` that the settings do not read (the whole list: the setting replaces the default) | `git ls-files` |
+| `jsClasses` | a rule without a class for each host of an external tag that no rule names | counted from the records |
+
+The directory names are the only guess that is made without the records, and they are guesses: look at the evidence before taking them.
+What the tool cannot suggest: `jsWebRoot`, `jsOwnHosts`, the values of `jsVars` and the class of a host.
+
 ## How a URL is resolved
 
 For a URL of the site, in this order:
@@ -272,8 +303,9 @@ Library: besides the index,
   are answered from memory: `js_tags::file_tags`, `js_tags::who_loads` and `js_tags::page_scripts` are what the MCP tools `js_tags`,
   `who_loads_js` and `page_scripts` ask (see the README).
 
-Run: `js-tags-scan --root <repository> [--no-reach]` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`). Building the
-include index for `reach` takes most of the time (about 11 s for mansion-review.jp); `--no-reach` skips it (about 4 s).
+Run: `js-tags-scan --root <repository> [--no-reach]` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`). Reading
+the files takes most of the time (the tree-sitter parser: about 7 s for the 1.5k files with tags of mansion-review.jp); the include index
+for `reach` and `emitted_by` adds about 10 s, and `--no-reach` skips it. `--suggest` prints the settings the tags suggest instead of the tags (next section).
 
 ## Using it with git
 

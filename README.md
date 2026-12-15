@@ -43,7 +43,7 @@ Everything else is passed through to Intelephense untouched.
 
 - [Install](#install) · [Quick start](#quick-start) · [Configuration](#configuration)
 - [The mapping file](#the-mapping-file) · [What the LSP proxy does](#what-the-lsp-proxy-does)
-- [MCP: the include index](#mcp-the-include-index) · [MCP: LSP for Codex](#mcp-lsp-for-codex) · [Editor clients (Neovim)](#editor-clients-neovim)
+- [MCP: the include index](#mcp-the-include-index) · [JavaScript in templates](#javascript-in-templates) · [MCP: LSP for Codex](#mcp-lsp-for-codex) · [Editor clients (Neovim)](#editor-clients-neovim)
 - [The resident daemon](#the-resident-daemon) · [Performance](#performance)
 - [Development](#development) · [Tests](#tests) · [Troubleshooting](#troubleshooting)
 
@@ -64,6 +64,8 @@ This puts every program into `target/release/`:
 | `php-include-daemon` | the resident daemon that owns the indexes (started on demand) |
 | `php-include-mcp` | the MCP server for the include index (started by `php-include-lsp mcp`) |
 | `php-lsp-mcp` | the read-only MCP adapter for an LSP server (started by `php-include-lsp lsp-mcp`) |
+| `js-tags-scan` | lists the `<script>` / `<link>` tags of a repository as JSON Lines, or suggests the js settings of the mapping file (`--suggest`); see [JavaScript in templates](#javascript-in-templates) |
+| `js-lsp-proxy` | an LSP server for the inline scripts of templates and the scripts they load (in front of `tsc --lsp --stdio`) |
 
 `mcp`, `daemon` and `lsp-mcp` start the binary that sits next to `php-include-lsp`, so keep them in the same directory. There is no
 wrapper script: the configuration below names `target/release/php-include-lsp` itself. Rebuild after a `git pull`; a running daemon
@@ -330,6 +332,50 @@ index is ready, then again only for a file that changed. They are facts of the c
 A tool call waits up to 20 seconds (`PHP_INCLUDE_LSP_READY_WAIT`) for the index of the file's repository. If the index is still being
 built the answer is **provisional**: it is made of the files read so far and ends with a note that says how many. A file without a
 mapping file above it is an error (`no_mapping_file`): create the file with `php-include-lsp init`.
+
+## JavaScript in templates
+
+Script tags are not only in `.tpl` files: they are strings that PHP pushes onto an array (`$tags[] = '<script src=...>'`), a helper that
+returns a tag, a `file_get_contents()` of a snippet, a `document.write()`. The `js-tags` crate finds all of these and answers, for
+each tag, how it gets into the page (`route`), where it loads from, who wrote it (`in-house` / `library` / `third-party`), whether the
+file exists, and which pages it belongs to. The MCP tools `js_tags`, `who_loads_js` and `page_scripts` (above) ask it through the daemon;
+[docs/js-tags.md](docs/js-tags.md) has the record format and every setting. It knows facts of the tree that is checked out, not history:
+`git log -S` on the `search_keys` of a tag answers "since when".
+
+**Settings.** Everything that is specific to a repository (the web root, the variables of a URL, which hosts are libraries, the arrays
+that tags are pushed onto, the directories of third-party code) is in the mapping file: `jsWebRoot`, `jsOwnHosts`, `jsVars`,
+`jsClasses`, `jsPushArrays`, `jsSamplePaths`, `jsVendorPaths`, `jsProxyPrefixes` and `jsHtaccess`. The tool names none of them itself. A
+new repository does not need them written by hand:
+
+```sh
+js-tags-scan --root /path/to/repository --suggest
+```
+
+prints, for what the tags found say, the settings to paste (`settings`) and why (`evidence`: counts and places). A value that only a
+person knows is `null`. Set `jsWebRoot` and `jsOwnHosts` first (they are not suggested), run it again, paste what is right, and run it
+again until `product_targets` has no `missing` or `unresolved` that you cannot explain. The daemon reads the mapping file and the
+`.htaccess` files when it loads a repository, so a change needs a new daemon: send it `shutdown` (see [The resident daemon](#the-resident-daemon)) or wait for it to exit after `PHP_INCLUDE_LSP_IDLE`; the next client starts one.
+
+**An editor for the scripts.** `js-lsp-proxy` is a language server for JavaScript in `.tpl` / `.php` files and in the scripts they load:
+go to definition, references, document symbols and diagnostics, with the positions of the template. It runs `tsc --lsp --stdio` of
+TypeScript 7 (`npm install -g typescript@7`; `--server` and `--server-arg` name another server) and, with `--pages`, shows each page the
+scripts it loads (the include graph comes from the daemon; while the index is being built the answers are marked provisional). See
+[docs/js-lsp-proxy.md](docs/js-lsp-proxy.md). In Neovim 0.11 or later:
+
+```lua
+vim.lsp.config('js_lsp_proxy', {
+  cmd = { '/path/to/php-include-lsp/target/release/js-lsp-proxy', '--pages' },
+  filetypes = { 'php', 'javascript' },            -- the file type of your .tpl files (here: set to php)
+  root_markers = { '.intelephense-inject.json' },
+})
+vim.lsp.enable('js_lsp_proxy')
+vim.filetype.add({ extension = { tpl = 'php' } })
+```
+
+Run it next to the Intelephense client: Intelephense answers for the PHP of a template, `js-lsp-proxy` for its scripts. The client may
+use any language id for a template. On a page that loads two scripts that define the same global, the command `js-lsp-proxy.setPage`
+(`workspace/executeCommand`) chooses the page a file is shown in. The proxy asks the client for the whole text of a buffer on every
+change, and a change of a script on disk is not noticed until the file is opened again.
 
 ## MCP: LSP for Codex
 
