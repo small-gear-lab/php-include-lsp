@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/lsp-client", "crates/lsp-mcp", "crates/include-resolver", "crates/php-scope", "crates/js-tags", "crates/js-lsp-proxy", "crates/include-index", "crates/include-daemon", "crates/include-client", "crates/include-mcp", "crates/php-include-lsp"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
