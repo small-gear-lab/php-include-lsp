@@ -48,6 +48,22 @@ struct FindArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct PagesArgs {
+	/// the template or PHP file whose pages are wanted, absolute or relative to the working directory
+	file: String,
+	/// only the pages whose path has this text in it (without case)
+	contains: Option<String>,
+	/// only the pages whose path starts with this text
+	prefix: Option<String>,
+	/// the `next cursor` of the last answer (the path of its last page): lists the pages after it
+	cursor: Option<String>,
+	/// how many pages are listed (default 200)
+	limit: Option<i64>,
+	/// list the pages that are reached only through includes with variables (default: those reached through exact and candidate edges)
+	fuzzy: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct LineArgs {
 	/// PHP / template file, absolute or relative to the working directory
 	file: String,
@@ -429,6 +445,44 @@ fn tags_text(file: &str, result: &Value) -> String {
 	}
 	if tags.len() > LISTED {
 		out.push(format!("  ... {} more", tags.len() - LISTED));
+	}
+	out.join("\n")
+}
+
+/// The text of a `pages_of` answer.
+fn pages_text(result: &Value) -> String {
+	let file = result["file"].as_str().unwrap_or("");
+	let fuzzy = result["fuzzy"].as_bool().unwrap_or(false);
+	let (kind, count, other) = if fuzzy {
+		(
+			"through includes with variables only",
+			result["fuzzy_pages"].as_u64().unwrap_or(0),
+			result["pages"].as_u64().unwrap_or(0),
+		)
+	} else {
+		(
+			"through exact and candidate includes",
+			result["pages"].as_u64().unwrap_or(0),
+			result["fuzzy_pages"].as_u64().unwrap_or(0),
+		)
+	};
+	let entries: Vec<&str> = result["entries"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_str)
+		.collect();
+	let mut out = vec![format!(
+		"{file}: {count} page(s) {kind}; {} match the filter, {} listed ({other} more of the other kind):",
+		result["matching"].as_u64().unwrap_or(0),
+		entries.len()
+	)];
+	out.extend(entries.iter().map(|e| format!("  {e}")));
+	if let Some(next) = result["next_cursor"].as_str() {
+		out.push(format!(
+			"  ... {} more: ask again with cursor \"{next}\"",
+			result["remaining"].as_u64().unwrap_or(0)
+		));
 	}
 	out.join("\n")
 }
@@ -865,6 +919,28 @@ impl IncludeServer {
 					)
 					.await?;
 				let text = found_text(&reply.result);
+				Ok((text, reply))
+			})
+			.await
+	}
+
+	#[rmcp::tool(
+		description = "Every page (entry point: a file that nothing includes) that a template or PHP file belongs to, sorted by path and without the limit of ten of `js_tags`: the pages a tag of that file shows on. Filter by `contains` or `prefix` of the path; a long list continues with `cursor` (the path of the last page of the answer before; the same list whatever changes between two questions). `fuzzy` lists the pages that are reached only through includes with variables."
+	)]
+	async fn pages_of(
+		&self,
+		Parameters(args): Parameters<PagesArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self
+					.ask(
+						"pages_of",
+						json!({"path": path, "contains": args.contains, "prefix": args.prefix, "cursor": args.cursor, "limit": args.limit, "fuzzy": args.fuzzy}),
+					)
+					.await?;
+				let text = pages_text(&reply.result);
 				Ok((text, reply))
 			})
 			.await

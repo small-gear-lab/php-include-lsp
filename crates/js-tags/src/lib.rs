@@ -25,7 +25,9 @@ pub use helper::{Forward, HelperIndex, HelperTag};
 pub use include_index::Index;
 pub use jsfacts::JsFacts;
 pub use page::{PageCache, PageSet};
-pub use query::{Annotator, Find, entries_of, file_tags, find_tags, page_scripts, who_loads};
+pub use query::{
+	Annotator, Find, PagesOf, entries_of, file_tags, find_tags, page_scripts, pages_of, who_loads,
+};
 pub use reach::{Reach, ReachCache};
 pub use resolve::Reason;
 use resolve::{Src, classify, resolve};

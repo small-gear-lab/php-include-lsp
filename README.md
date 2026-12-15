@@ -321,6 +321,10 @@ absolute or relative to the working directory):
   PHP expressions, and what they say: the URLs and hosts in their strings, the globals they define and the functions they call
 - `find_js_tags(file, query)`: where the tags of a host, a global (`_taboola`, `twq`) or a path are, in the whole repository: the file, the line,
   what matched (a URL, a host, or what an inline script says), the class, the status and the pages it reaches, narrowed by `class` (`third-party`) and `scope`
+- `pages_of(file)`: every page (an entry point that nothing includes) that a template or PHP file belongs to, sorted by path, not only the first ten
+  of `js_tags`: the pages that a tag of the file shows on. `contains` / `prefix` narrow the paths, a long list continues with `cursor` (the path of the
+  last page of the answer before, so the list is the same whatever changes between two questions), `fuzzy` lists the pages reached only through
+  includes with variables
 - `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those that PHP pushes onto an array a template prints),
   the PHP includes that put it into an inline script, and the pages they belong to. A script that does not exist is found by the URL
   of the tags (`x.js` that is served from `x.php`)

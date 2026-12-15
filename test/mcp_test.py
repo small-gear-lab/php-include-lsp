@@ -41,7 +41,7 @@ def tool(tool_name, **args):
     return r['isError'], r['content'][0]['text']
 
 assert hello()['result']['serverInfo']['name'] == 'php-include-lsp'
-assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['find_js_tags', 'include_tree', 'js_tags', 'page_scripts', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes', 'who_loads_js']
+assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['find_js_tags', 'include_tree', 'js_tags', 'page_scripts', 'pages_of', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes', 'who_loads_js']
 err, t = tool('who_includes', file='part.php'); assert not err and 'exact     main.php:3' in t, t
 err, t = tool('resolve_include', file='main.php', line=3); assert not err and 'part.php' in t, t
 err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'exact include edges' in t, t
@@ -69,6 +69,10 @@ err, t = tool('find_js_tags', file='head.tpl', query='LIB.JS'); assert not err a
 err, t = tool('find_js_tags', file='head.tpl', query='inline_value'); assert not err and 'global=inline_value' in t and 'inline_script' in t, t
 err, t = tool('find_js_tags', file='head.tpl', query='nothing-like-this'); assert not err and 'No tag matches' in t, t
 err, t = tool('find_js_tags', **{'file': 'head.tpl', 'query': 'lib.js', 'class': 'third-party'}); assert not err and 'No tag matches' in t and 'class third-party' in t, t
+# the pages of a template, all of them, and the filters
+err, t = tool('pages_of', file='head.tpl'); assert not err and 'head.tpl: 1 page(s)' in t and '  index.php' in t and 'cursor' not in t, t
+err, t = tool('pages_of', file='head.tpl', contains='NOPE'); assert not err and '0 match the filter' in t, t
+err, t = tool('pages_of', file='head.tpl', cursor='index.php'); assert not err and '0 listed' in t, t
 err, t = tool('page_scripts', file='index.php')
 assert not err and 'Page index.php' in t and '  js/lib.js' in t and '  head.tpl' in t and 'branches of an `if`' in t, t
 err, t = tool('include_tree', file='part.php', depth=2); assert 'leaf.php:3' in t and 'main.php:3' in t, t

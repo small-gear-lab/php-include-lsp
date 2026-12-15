@@ -307,6 +307,17 @@ Notes:
 - Hosts are compared without case and port; `/../x.js` cannot leave the web root.
 - A URL of this site written without a host takes the first of `jsOwnHosts` when the `jsClasses` rules are matched.
 
+
+### All the pages of a file (`pages_of`)
+
+`reach.entries` lists ten pages, and `find_js_tags` up to thirty. `js_tags::pages_of` (the daemon's `pages_of`, the MCP tool of the same
+name) lists every page of a file, sorted by path: `{"file", "fuzzy", "pages", "fuzzy_pages", "matching", "remaining", "entries", "next_cursor"}`.
+`contains` (without case) and `prefix` narrow the paths; `limit` (default 200) caps one answer, and `next_cursor` is the path of its last page
+(`null` at the end): ask again with `cursor` set to it to get the pages that sort after it. The cursor is a path, not a position, and the daemon
+keeps nothing between two questions, so pages that appear or go in between cannot repeat or skip another one. `fuzzy: true` lists the pages that
+are reached only through includes with variables, instead of those reached through exact and candidate edges. It needs the include index only,
+not the script tags.
+
 ### Helper functions
 
 A function that returns script tags writes them as strings in its body. Those tags are records of their own (`php_string_tag`, with

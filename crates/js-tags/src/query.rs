@@ -295,6 +295,55 @@ pub fn find_tags(store: &Store, index: &Index, find: &Find) -> Value {
 	})
 }
 
+/// What `pages_of` lists.
+#[derive(Debug, Clone)]
+pub struct PagesOf {
+	/// only the pages whose path has this text in it (without case)
+	pub contains: Option<String>,
+	/// only the pages whose path starts with this text
+	pub prefix: Option<String>,
+	/// the `next_cursor` of the last answer: the pages that sort after it
+	pub cursor: Option<String>,
+	/// how many pages are listed
+	pub limit: usize,
+	/// list the pages that are reached only through includes with variables, instead of those reached through exact and candidate edges
+	pub fuzzy: bool,
+}
+
+/// Every page (entry point) of a repository-relative file, sorted by path, not only the first ten.
+///
+/// The cursor is the path of the last page of the answer before: the list is the same whatever changes between two questions.
+#[must_use]
+pub fn pages_of(index: &Index, rel: &str, find: &PagesOf) -> Value {
+	let (strong, fuzzy_only) = ReachCache::new(index).split_entries(rel);
+	let (exact_count, fuzzy_count) = (strong.len(), fuzzy_only.len());
+	let wanted = if find.fuzzy { fuzzy_only } else { strong };
+	let contains = find.contains.as_deref().map(str::to_lowercase);
+	let matching: Vec<&String> = wanted
+		.iter()
+		.filter(|p| {
+			find.prefix.as_deref().is_none_or(|x| p.starts_with(x))
+				&& contains
+					.as_deref()
+					.is_none_or(|c| p.to_lowercase().contains(c))
+		})
+		.collect();
+	let after: Vec<&String> = matching
+		.iter()
+		.copied()
+		.filter(|p| find.cursor.as_deref().is_none_or(|c| p.as_str() > c))
+		.collect();
+	let listed: Vec<&String> = after.iter().copied().take(find.limit).collect();
+	let next_cursor = (after.len() > listed.len())
+		.then(|| listed.last().map(|p| (*p).clone()))
+		.flatten();
+	json!({
+		"file": rel, "fuzzy": find.fuzzy, "pages": exact_count, "fuzzy_pages": fuzzy_count,
+		"matching": matching.len(), "remaining": after.len() - listed.len(),
+		"entries": listed, "next_cursor": next_cursor,
+	})
+}
+
 /// Who loads a repository-relative script, and the pages those places belong to.
 #[must_use]
 pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -> Value {
@@ -792,6 +841,66 @@ mod tests {
 		let (dir, store, index) = fixture("query-page");
 		let page = page_scripts(&store, &index, "a.php");
 		assert_eq!(page["scripts"], json!(["js/inc.js", "js/lib.js"]));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn every_page_of_a_file_is_listed_in_pages_after_a_cursor() {
+		let mut files: Vec<(String, String)> = (0..5)
+			.map(|n| {
+				(
+					format!("page{n}.php"),
+					"<?php include 'part.tpl';\n".to_owned(),
+				)
+			})
+			.collect();
+		files.push((
+			"part.tpl".to_owned(),
+			"<script src=\"/js/a.js\"></script>\n".to_owned(),
+		));
+		let refs: Vec<(&str, &str)> = files
+			.iter()
+			.map(|(a, b)| (a.as_str(), b.as_str()))
+			.collect();
+		let (dir, _store, index) = repo("query-pages-of", &refs);
+		let ask = |cursor: Option<&str>, contains: Option<&str>| {
+			pages_of(
+				&index,
+				"part.tpl",
+				&PagesOf {
+					contains: contains.map(str::to_owned),
+					prefix: None,
+					cursor: cursor.map(str::to_owned),
+					limit: 2,
+					fuzzy: false,
+				},
+			)
+		};
+		let first = ask(None, None);
+		assert_eq!(first["pages"], 5, "{first}");
+		assert_eq!(
+			first["entries"],
+			json!(["page0.php", "page1.php"]),
+			"{first}"
+		);
+		assert_eq!(first["next_cursor"], "page1.php");
+		assert_eq!(first["remaining"], 3);
+		let second = ask(first["next_cursor"].as_str(), None);
+		assert_eq!(
+			second["entries"],
+			json!(["page2.php", "page3.php"]),
+			"{second}"
+		);
+		let last = ask(second["next_cursor"].as_str(), None);
+		assert_eq!(last["entries"], json!(["page4.php"]), "{last}");
+		assert!(last["next_cursor"].is_null(), "{last}");
+		// a filter narrows the list but not the pages that the file has
+		let some = ask(None, Some("PAGE3"));
+		assert_eq!(some["entries"], json!(["page3.php"]));
+		assert_eq!(
+			(some["matching"].clone(), some["pages"].clone()),
+			(json!(1), json!(5))
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

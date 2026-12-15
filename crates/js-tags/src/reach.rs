@@ -89,6 +89,23 @@ impl<'a> ReachCache<'a> {
 			.collect()
 	}
 
+	/// Every entry point of a file, in two sets (repository-relative): those reached through exact and candidate edges, and those
+	/// reached only through fuzzy edges (includes with variables).
+	pub fn split_entries(&mut self, rel: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+		let root = format!("{}/", self.index.root);
+		let abs = format!("{root}{rel}");
+		let strong = self.entries_above(&abs, false);
+		let all = self.entries_above(&abs, true);
+		let relative = |set: BTreeSet<String>| -> BTreeSet<String> {
+			set
+				.into_iter()
+				.map(|e| e.strip_prefix(&root).unwrap_or(&e).to_owned())
+				.collect()
+		};
+		let fuzzy = all.difference(&strong).cloned().collect();
+		(relative(strong), relative(fuzzy))
+	}
+
 	/// The pages of a repository-relative file.
 	pub fn reach(&mut self, rel: &str) -> Reach {
 		if let Some(known) = self.memo.get(rel) {

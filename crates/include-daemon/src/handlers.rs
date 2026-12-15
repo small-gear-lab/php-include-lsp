@@ -299,6 +299,17 @@ impl Daemon {
 					limit: number("limit").map_or(100, |n| usize::try_from(n).unwrap_or(100)),
 				},
 			),
+			"pages_of" => js_tags::pages_of(
+				&index,
+				&rel,
+				&js_tags::PagesOf {
+					contains: text("contains").map(str::to_owned),
+					prefix: text("prefix").map(str::to_owned),
+					cursor: text("cursor").map(str::to_owned),
+					limit: number("limit").map_or(200, |n| usize::try_from(n).unwrap_or(200)),
+					fuzzy: p.get("fuzzy").and_then(Value::as_bool).unwrap_or(false),
+				},
+			),
 			"js_entries" => {
 				let files = Repo::js_files(&index, &repo.root);
 				json!({"entries": js_tags::entries_of(&repo.js, &index, &files, &rel)})
