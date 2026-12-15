@@ -372,8 +372,19 @@ fn tags_text(file: &str, result: &Value) -> String {
 		let note = tag["route_note"]
 			.as_str()
 			.map_or_else(String::new, |n| format!("  [{n}]"));
+		let why = tag["target_reason"]["code"]
+			.as_str()
+			.map_or_else(String::new, |code| {
+				tag["target_reason"]["detail"]
+					.as_str()
+					.filter(|d| !d.is_empty())
+					.map_or_else(
+						|| format!("  <{code}>"),
+						|detail| format!("  <{code}: {detail}>"),
+					)
+			});
 		out.push(format!(
-			"  L{:<5} {:<19} {}{scope} / {:<10} {what}{note}",
+			"  L{:<5} {:<19} {}{scope} / {:<10} {what}{note}{why}",
 			tag["site"]["line"].as_u64().unwrap_or(0),
 			tag["route"].as_str().unwrap_or(""),
 			tag["class"].as_str().unwrap_or(""),

@@ -105,6 +105,25 @@ Rules are evaluated top to bottom and the first match wins.
 It is separate from `class`: a `library` rule can match a path whose file is gone. `class: unknown` with `target_status != missing`
 is the set that needs a rule.
 
+### `target_reason` (why a URL is not resolved)
+
+`null` unless `target_status` is `unresolved` or `partial`; then `{"code": ..., "detail": ...}`. Every `unresolved` has one.
+
+| code | when | detail |
+|---|---|---|
+| `unknown_variable` | a PHP variable of the URL has no value in `jsVars` | the variables (add them to `jsVars` to resolve the URL) |
+| `too_many_candidates` | the candidates of the variables give more than 32 combinations | the variables |
+| `relative_url` | `../js/x.js`: the file is found from the URL of the page that loads it, which is not known here | the relative path |
+| `ambiguous_relative` | a relative URL names several files | the files |
+| `some_candidates_missing` | (`partial`) some of the candidates exist and some do not | the candidates that do not exist |
+| `helper_call` | a helper function returns the tag | the function |
+| `no_tag_in_expression` | the expression pushed onto `$_header['js']` holds no tag | |
+| `empty` | the URL is empty | |
+| `other` | none of the above fits | the state of the URL |
+
+`other` is never left out: a repository with many of them has a reason that is not named yet. Consumers must tolerate codes they do
+not know. A relative URL that is not found is `unresolved`, never `missing`: `missing` is for a URL that is complete and has no file.
+
 ### `inline`
 
 `null` for external references. For `inline_script`: `{"bytes": 812, "has_php": true, "php_exprs": ["json_encode($x)"]}`.

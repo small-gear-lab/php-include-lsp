@@ -7,6 +7,27 @@ use crate::{
 	template::{CLOSE, OPEN, Template},
 };
 
+/// Why a URL is not resolved (or only partly): a short code and the detail that tells what to do about it.
+///
+/// Codes: `unknown_variable` (a PHP variable of the URL has no value in the mapping file; the detail names it),
+/// `too_many_candidates`, `relative_url` (the file of a relative URL depends on the URL of the page), `ambiguous_relative`,
+/// `some_candidates_missing`, `empty`, and `other` for what none of these fits: it carries the state of the URL, and a
+/// repository that has many of them has a reason that is not named yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+	pub code: &'static str,
+	pub detail: String,
+}
+
+impl Reason {
+	fn new(code: &'static str, detail: impl Into<String>) -> Self {
+		Self {
+			code,
+			detail: detail.into(),
+		}
+	}
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Src {
 	pub raw: String,
@@ -24,6 +45,8 @@ pub struct Src {
 	pub note: Option<String>,
 	/// `exists`, `missing`, `external` or `unresolved` (see docs/js-tags.md)
 	pub target: &'static str,
+	/// why `target` is `unresolved` or `partial`
+	pub reason: Option<Reason>,
 	/// when a variable has several candidate values: every combination, with its own result
 	pub candidates: Vec<Candidate>,
 }
@@ -102,7 +125,8 @@ enum Part {
 	/// a variable with several candidate values: (its canonical name, the values).
 	/// The same variable written twice takes the same value in both places.
 	Choices(String, Vec<String>),
-	Unknown,
+	/// a variable that has no value in the mapping file (its name)
+	Unknown(String),
 }
 
 /// The most combinations of candidate values that are tried; above it the variables count as unknown.
@@ -147,7 +171,7 @@ fn expand(parts: &[Part], choices: &[(String, Vec<String>)], combinations: usize
 			for part in parts {
 				match part {
 					Part::Lit(l) => text.push_str(l),
-					Part::Unknown => text.push('*'),
+					Part::Unknown(_) => text.push('*'),
 					Part::Choices(name, values) => {
 						let at = choices.iter().position(|(n, _)| n == name).unwrap_or(0);
 						text.push_str(&values[picked[at]]);
@@ -190,13 +214,24 @@ pub fn resolve(
 				parts.push(Part::Lit(std::mem::take(&mut lit)));
 				parts.push(Part::Choices(name, values.clone()));
 			}
-			_ => {
+			(name, _) => {
 				parts.push(Part::Lit(std::mem::take(&mut lit)));
-				parts.push(Part::Unknown);
+				parts.push(Part::Unknown(name.unwrap_or_else(|| "?".to_owned())));
 			}
 		}
 	}
 	parts.push(Part::Lit(lit));
+	// the query and the fragment are not part of the file: what is written after them (`?v=<?= $x ?>`) does not matter
+	let cut = parts.iter().enumerate().find_map(|(i, part)| match part {
+		Part::Lit(text) => text.find(['?', '#']).map(|at| (i, at)),
+		_ => None,
+	});
+	if let Some((i, at)) = cut {
+		parts.truncate(i + 1);
+		if let Part::Lit(text) = &mut parts[i] {
+			text.truncate(at);
+		}
+	}
 	// the variables with candidates, each once, in the order they first appear
 	let mut choices: Vec<(String, Vec<String>)> = Vec::new();
 	for part in &parts {
@@ -210,15 +245,25 @@ pub fn resolve(
 		.iter()
 		.map(|(_, values)| values.len())
 		.fold(1_usize, usize::saturating_mul);
-	if combinations > MAX_COMBINATIONS {
+	let too_many = combinations > MAX_COMBINATIONS;
+	if too_many {
 		for part in &mut parts {
-			if matches!(part, Part::Choices(..)) {
-				*part = Part::Unknown;
+			if let Part::Choices(name, _) = part {
+				let name = std::mem::take(name);
+				*part = Part::Unknown(name);
 			}
 		}
 		choices.clear();
 	}
-	let unknown = parts.iter().any(|p| matches!(p, Part::Unknown));
+	let mut unknown_vars: Vec<String> = Vec::new();
+	for part in &parts {
+		if let Part::Unknown(name) = part
+			&& !unknown_vars.contains(name)
+		{
+			unknown_vars.push(name.clone());
+		}
+	}
+	let unknown = !unknown_vars.is_empty();
 	let multi = !choices.is_empty();
 	// the text with every variable that is not a single value written as `*`
 	let star: String = parts
@@ -232,6 +277,7 @@ pub fn resolve(
 	if !multi {
 		let mut single = resolve_url(&star, unknown, raw, cfg, file_rel);
 		single.search_keys = keys;
+		give_reason(&mut single, &unknown_vars, too_many);
 		return single;
 	}
 	let combos = expand(&parts, &choices, combinations);
@@ -242,6 +288,16 @@ pub fn resolve(
 		.iter()
 		.map(|c| resolve_url(c, unknown, raw.clone(), cfg, file_rel))
 		.collect();
+	merge_candidates(&mut base, &each);
+	base.search_keys = keys;
+	base.local_path = each.iter().find_map(|s| s.local_path.clone());
+	base.confidence = if unknown { "fuzzy" } else { "candidate" };
+	give_reason(&mut base, &unknown_vars, too_many);
+	base
+}
+
+/// The record of a URL with several candidate values: what each candidate resolves to, and what they say together.
+fn merge_candidates(base: &mut Src, each: &[Src]) {
 	base.candidates = each
 		.iter()
 		.map(|s| Candidate {
@@ -258,10 +314,39 @@ pub fn resolve(
 	} else {
 		"unresolved"
 	};
-	base.search_keys = keys;
-	base.local_path = each.iter().find_map(|s| s.local_path.clone());
-	base.confidence = if unknown { "fuzzy" } else { "candidate" };
-	base
+	if base.target == "partial" {
+		let gone: Vec<&str> = each
+			.iter()
+			.filter(|s| s.target != "exists")
+			.filter_map(|s| s.resolved.as_deref())
+			.collect();
+		base.reason = Some(Reason::new("some_candidates_missing", gone.join(", ")));
+	}
+	if base.target == "unresolved" {
+		base.reason = each.iter().find_map(|s| s.reason.clone());
+	}
+}
+
+/// A reason for every `unresolved` that has none yet: the variables that have no value, or `other`.
+fn give_reason(src: &mut Src, unknown_vars: &[String], too_many: bool) {
+	if src.target != "unresolved" || src.reason.is_some() {
+		return;
+	}
+	src.reason = Some(if too_many {
+		Reason::new("too_many_candidates", unknown_vars.join(", "))
+	} else if !unknown_vars.is_empty() {
+		Reason::new("unknown_variable", unknown_vars.join(", "))
+	} else {
+		Reason::new(
+			"other",
+			format!(
+				"raw: {}; resolved: {}; host: {}",
+				src.raw,
+				src.resolved.as_deref().unwrap_or("-"),
+				src.host.as_deref().unwrap_or("-")
+			),
+		)
+	});
 }
 
 /// A URL of this site: look for its file (`path` starts with `/`; `absolute` is the full URL if there was a host).
@@ -321,10 +406,16 @@ fn resolve_relative(src: &mut Src, rel: String, fuzzy: bool, cfg: &Config, file_
 		}
 	}
 	src.search_keys = keys_of(&rel);
-	if found.is_empty() && !rel.contains('*') && !fuzzy {
-		src.target = "missing";
-	}
 	src.own = true;
+	if !rel.contains('*') && found.len() != 1 {
+		// the directory of a relative URL is the one of the page that loads it, which is not known here
+		src.reason = Some(if found.is_empty() {
+			Reason::new("relative_url", rel.clone())
+		} else {
+			let list: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+			Reason::new("ambiguous_relative", list.join(", "))
+		});
+	}
 	let fuzzy = if let [(only, note)] = found.as_slice() {
 		src.target = "exists";
 		src.local_path = Some(only.clone());
@@ -358,6 +449,7 @@ fn resolve_url(
 	let url = substituted[..end].trim().to_owned();
 	if url.is_empty() {
 		src.confidence = "fuzzy";
+		src.reason = Some(Reason::new("empty", ""));
 		return src;
 	}
 	let absolute = url
@@ -576,6 +668,50 @@ mod tests {
 			"web/p.tpl",
 		);
 		assert_eq!(s.candidates.len(), 4);
+	}
+
+	fn reason(src: &Src) -> (&'static str, String) {
+		let r = src.reason.as_ref().expect("an unresolved URL has a reason");
+		(r.code, r.detail.clone())
+	}
+
+	#[test]
+	fn a_variable_without_a_value_is_named() {
+		let s = run("https://code.x.com/\u{1}0\u{2}/h.js", &["$v['k']"], &[]);
+		assert_eq!(s.target, "unresolved");
+		assert_eq!(reason(&s), ("unknown_variable", "$v['k']".to_owned()));
+	}
+
+	#[test]
+	fn a_variable_in_the_query_does_not_matter() {
+		// `/js/a.js?v=<?= $x ?>`: the file is known, whatever `$x` is
+		let s = run("/js/a.js?v=\u{1}0\u{2}", &["$x"], &[]);
+		assert_eq!(s.target, "missing");
+		assert!(s.reason.is_none());
+		assert_eq!(s.confidence, "exact");
+		// ... but a variable before the query does
+		let s = run("/js/\u{1}0\u{2}.js?v=1", &["$x"], &[]);
+		assert_eq!(reason(&s), ("unknown_variable", "$x".to_owned()));
+	}
+
+	#[test]
+	fn a_relative_url_that_is_not_found_is_unresolved_not_missing() {
+		let s = run("../js/x.js", &[], &[]);
+		assert_eq!(s.target, "unresolved");
+		assert_eq!(reason(&s), ("relative_url", "../js/x.js".to_owned()));
+	}
+
+	#[test]
+	fn an_empty_url_and_the_rest_have_a_reason_too() {
+		assert_eq!(reason(&run("?v=1", &[], &[])).0, "empty");
+		// what no reason fits is `other`, never no reason
+		let mut s = Src {
+			raw: "x".to_owned(),
+			target: "unresolved",
+			..Src::default()
+		};
+		give_reason(&mut s, &[], false);
+		assert_eq!(s.reason.as_ref().map(|r| r.code), Some("other"));
 	}
 
 	#[test]

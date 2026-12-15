@@ -19,7 +19,7 @@ w('other.php', "<?php\ninclude ROOT . '/part.php';\n")   # includes part.php wit
 # a page with script tags: index.php includes head.tpl, which loads js/lib.js and has an inline script
 os.makedirs(os.path.join(repo, 'js'))
 w('index.php', "<?php\ninclude ROOT . '/head.tpl';\n")
-w('head.tpl', "<script src=\"/js/lib.js\"></script>\n<script>var inline_value = 1;</script>\n<script src=\"/js/missing.js\"></script>\n")
+w('head.tpl', "<script src=\"/js/lib.js\"></script>\n<script>var inline_value = 1;</script>\n<script src=\"/js/missing.js\"></script>\n<script src=\"../js/rel.js\"></script>\n<script src=\"<?= $_item['key'] ?>/x.js\"></script>\n")
 w('js/lib.js', "function lib() {}\n")
 w('js/unused.js', "function unused() {}\n")
 
@@ -56,7 +56,9 @@ assert not err and 'nothing includes this file' in t, t
 err, t = tool('variable_coverage', file='leaf.php', line=0, name='x'); assert err and '1-based' in t, t
 # the script tags: what a file loads, who loads a script, the scripts of a page
 err, t = tool('js_tags', file='head.tpl')
-assert not err and '3 tag(s) in head.tpl' in t and '1 page(s): index.php' in t, t
+assert not err and '5 tag(s) in head.tpl' in t and '1 page(s): index.php' in t, t
+# a URL that is not resolved says why: a relative URL depends on the page, a variable has no value
+assert 'unresolved' in t and '<relative_url: ../js/rel.js>' in t and "<unknown_variable: $_item['key']>" in t, t
 assert 'tpl_script_tag' in t and '-> js/lib.js' in t and 'exists' in t and 'inline_script' in t and 'missing' in t, t
 err, t = tool('js_tags', file='main.php'); assert not err and 'No script or link tags' in t, t
 err, t = tool('who_loads_js', file='js/lib.js')

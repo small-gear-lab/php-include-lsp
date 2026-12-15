@@ -21,6 +21,7 @@ pub use include_index::Index;
 pub use page::{PageCache, PageSet};
 pub use query::{file_tags, page_scripts, who_loads};
 pub use reach::{Reach, ReachCache};
+pub use resolve::Reason;
 use resolve::{Src, classify, resolve};
 pub use store::{FileScan, Store};
 use tag::{Hit, Kind, scan_code_attributes, scan_document_write, scan_tags};
@@ -53,6 +54,8 @@ pub struct Record {
 	pub class_reason: String,
 	/// whether the file the tag loads exists: `exists`, `missing`, `external`, `unresolved` or `inline`
 	pub target_status: &'static str,
+	/// why `target_status` is `unresolved` or `partial`
+	pub target_reason: Option<Reason>,
 	pub rel: Option<String>,
 	pub script_type: Option<String>,
 	pub is_async: bool,
@@ -106,6 +109,7 @@ impl Record {
 			"class": self.class,
 			"class_reason": self.class_reason,
 			"target_status": self.target_status,
+			"target_reason": self.target_reason.as_ref().map(|r| json!({"code": r.code, "detail": r.detail})),
 			"attrs": attrs,
 			"inline": self.inline.as_ref().map(|i| json!({
 				"bytes": i.bytes, "has_php": i.has_php, "php_exprs": i.php_exprs,
@@ -212,6 +216,7 @@ fn records_of(
 			class: "in-house".to_owned(),
 			class_reason: "inline".to_owned(),
 			target_status: "inline",
+			target_reason: None,
 			rel: None,
 			script_type: hit.attr("type").map(|t| tpl.restore(t)),
 			is_async: hit.has_attr("async"),
@@ -233,6 +238,7 @@ fn records_of(
 			let (class, reason) = classify(&src, ctx.cfg);
 			record.route_note.clone_from(&src.note);
 			record.target_status = src.target;
+			record.target_reason.clone_from(&src.reason);
 			record.src = Some(src);
 			record.class = class;
 			record.class_reason = reason;
@@ -371,6 +377,7 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 			Vec::new(),
 		)
 	};
+	let call_detail = keys.first().cloned().unwrap_or_default();
 	Record {
 		file: ctx.file.to_owned(),
 		line: pos.row + 1,
@@ -393,6 +400,18 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 		}
 		.to_owned(),
 		target_status: "unresolved",
+		target_reason: Some(Reason {
+			code: if route == "helper_returns_tag" {
+				"helper_call"
+			} else {
+				"no_tag_in_expression"
+			},
+			detail: if route == "helper_returns_tag" {
+				call_detail
+			} else {
+				"the pushed expression holds no script tag".to_owned()
+			},
+		}),
 		rel: None,
 		script_type: None,
 		is_async: false,
