@@ -118,7 +118,7 @@ impl<'a> PageCache<'a> {
 		// the scripts that the helper functions called by the files of the page write
 		if !calls.is_empty() {
 			let snapshot = self.store.snapshot();
-			let helpers = HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter()));
+			let helpers = HelperIndex::from_scans(snapshot.iter().map(|(_, scan)| &**scan));
 			for tag in calls.iter().flat_map(|name| helpers.tags_of(name)) {
 				if let Some(path) = tag.local_path.as_ref().filter(|p| is_javascript(p))
 					&& !page.scripts.contains(path)

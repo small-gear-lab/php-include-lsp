@@ -93,6 +93,7 @@ fn main() {
 	let store = js_tags::Store::new(cfg.clone());
 	// all the files first: a call of a helper function is tied to the tags the function writes, which may be in another file
 	let mut scans: Vec<(String, Vec<js_tags::Record>)> = Vec::new();
+	let mut read: Vec<std::sync::Arc<js_tags::FileScan>> = Vec::new();
 	for file in files {
 		// the files are relative to --root, but the records are relative to the root of the mapping file
 		let abs = if Path::new(&file).is_absolute() {
@@ -103,14 +104,15 @@ fn main() {
 		let rel = abs
 			.strip_prefix(&cfg.root)
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
-		let records = store.get(&rel).records.clone();
-		scans.push((rel, records));
+		let scan = store.get(&rel);
+		scans.push((rel, scan.records.clone()));
+		read.push(scan);
 	}
 	if suggest {
 		print_suggestions(&cfg, scans);
 		return;
 	}
-	let helpers = js_tags::HelperIndex::new(scans.iter().flat_map(|(_, records)| records.iter()));
+	let helpers = js_tags::HelperIndex::from_scans(read.iter().map(|scan| &**scan));
 	let (annotator_helpers, plain_helpers) = if with_reach {
 		(helpers, js_tags::HelperIndex::default())
 	} else {

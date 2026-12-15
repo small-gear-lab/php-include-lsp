@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 pub use config::{Config, Rule};
-pub use helper::{HelperIndex, HelperTag};
+pub use helper::{Forward, HelperIndex, HelperTag};
 pub use include_index::Index;
 pub use page::{PageCache, PageSet};
 pub use query::{Annotator, entries_of, file_tags, page_scripts, who_loads};
@@ -75,6 +75,8 @@ pub struct Reader {
 pub struct Analysis {
 	pub records: Vec<Record>,
 	pub readers: Vec<Reader>,
+	/// the functions the functions of the file call (for the helpers that return what another helper returns)
+	pub forwards: Vec<Forward>,
 	/// whether the file has inline scripts or event attributes
 	pub has_inline: bool,
 }
@@ -509,6 +511,38 @@ fn scan_readers(cfg: &Config, src: &str, tree: &Tree) -> Vec<Reader> {
 	readers
 }
 
+/// The calls in the bodies of the functions and methods of a file: who calls whom, by name.
+fn scan_forwards(src: &str, tree: &Tree) -> Vec<Forward> {
+	let mut forwards: Vec<Forward> = Vec::new();
+	let mut seen: std::collections::HashSet<(usize, &str)> = std::collections::HashSet::new();
+	// the nodes still to visit, each with the function (an index into `functions`) whose body it is in
+	let mut functions: Vec<String> = Vec::new();
+	let mut stack: Vec<(Node, Option<usize>)> = vec![(tree.root_node(), None)];
+	while let Some((node, mut function)) = stack.pop() {
+		if matches!(node.kind(), "function_definition" | "method_declaration")
+			&& let Some(name) = node.child_by_field_name("name")
+		{
+			functions.push(src[name.byte_range()].to_owned());
+			function = Some(functions.len() - 1);
+		} else if let Some(f) = function
+			&& is_call(node.kind())
+		{
+			let callee = call_name(node, src).trim_start_matches('\\');
+			if !callee.is_empty() && functions[f] != callee && seen.insert((f, callee)) {
+				forwards.push(Forward {
+					function: functions[f].clone(),
+					callee: callee.to_owned(),
+				});
+			}
+		}
+		let mut cursor = node.walk();
+		for child in node.children(&mut cursor) {
+			stack.push((child, function));
+		}
+	}
+	forwards
+}
+
 /// The name of the function or method whose body holds the node.
 fn enclosing_function(node: Node, src: &str) -> Option<String> {
 	let mut current = node.parent();
@@ -690,7 +724,11 @@ pub fn analyze(cfg: &Config, rel: &str, src: &str) -> Analysis {
 		.iter()
 		.any(|array| src.contains(array.split('[').next().unwrap_or(array)));
 	let may_have_inline = may_have_inline_code(&lower);
-	if !has_tags && !has_pushes && !may_have_inline {
+	// a function that returns the output captured since a buffer was started is worth reading, though it has no tag itself
+	let captures = ["ob_get_clean", "ob_get_contents", "ob_get_flush"]
+		.iter()
+		.any(|f| lower.contains(f));
+	if !has_tags && !has_pushes && !may_have_inline && !captures {
 		return Analysis::default();
 	}
 	// parsed once: the HTML of the file and the strings of the PHP code both come from this tree
@@ -707,7 +745,11 @@ pub fn analyze(cfg: &Config, rel: &str, src: &str) -> Analysis {
 		);
 	}
 	let mut readers = Vec::new();
+	let mut forwards = Vec::new();
 	if let Some(tree) = &tree {
+		if src.contains("function") {
+			forwards = scan_forwards(&src, tree);
+		}
 		if has_pushes {
 			scan_pushed_calls(&ctx, &src, tree, &mut out);
 			readers = scan_readers(cfg, &src, tree);
@@ -730,6 +772,7 @@ pub fn analyze(cfg: &Config, rel: &str, src: &str) -> Analysis {
 	Analysis {
 		records: out,
 		readers,
+		forwards,
 		has_inline: may_have_inline && !inline_scripts_in(&src, tree.as_ref()).is_empty(),
 	}
 }
@@ -910,6 +953,21 @@ mod tests {
 		assert_eq!(named[0].route, "helper_returns_tag");
 		assert_eq!(named[0].push_target.as_deref(), Some("$_header['js']"));
 		assert_eq!(named[0].line, 2);
+	}
+
+	#[test]
+	fn raw_is_the_php_of_the_tag_as_it_is_written() {
+		let cfg = Config::default();
+		let src = "<script src=\"<?php echo $a['u']; ?>js/a.js\"></script>\n<script src=\"<?= $_root[url] ?>js/b.js\"></script>\n";
+		let records = scan_source(&cfg, "a.tpl", src);
+		let raw: Vec<&str> = records
+			.iter()
+			.filter_map(|r| r.src.as_ref().map(|s| s.raw.as_str()))
+			.collect();
+		assert_eq!(
+			raw,
+			["<?php echo $a['u']; ?>js/a.js", "<?= $_root[url] ?>js/b.js"]
+		);
 	}
 
 	#[test]

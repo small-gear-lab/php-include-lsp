@@ -102,7 +102,7 @@ pub fn file_tags(store: &Store, index: &Index, rel: &str) -> Value {
 	let helpers = if records.iter().any(|r| HelperIndex::called(r).is_some()) {
 		// a call of a helper function is tied to the tags the function writes, which may be in any file
 		let snapshot = store.snapshot();
-		HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter()))
+		HelperIndex::from_scans(snapshot.iter().map(|(_, scan)| &**scan))
 	} else {
 		HelperIndex::default()
 	};
@@ -374,6 +374,92 @@ mod tests {
 			.filter_map(|t| t["local_path"].as_str())
 			.collect();
 		assert_eq!(linked, ["js/slider.js", "js/easing.js"], "{call}");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_helper_that_returns_what_another_helper_writes_is_tied_to_those_tags_through_it() {
+		let (dir, store, index) = repo(
+			"query-helper-chain",
+			&[
+				(
+					"tags.php",
+					"<?php\nfunction all_tags() {\n\treturn \"<script src='/js/base.js'></script>\\n<script src='/js/plugin.js'></script>\";\n}\n\
+					 function plugin_tags() {\n\t$all = all_tags();\n\t$list = explode(\"\\n\", trim($all));\n\tarray_shift($list);\n\treturn implode(\"\\n\", $list);\n}\n\
+					 function plugin_tags_again() {\n\treturn plugin_tags();\n}\n",
+				),
+				(
+					"page.tpl",
+					"<?php\n$_header['js'][] = plugin_tags_again();\n$_header['js'][] = all_tags();\n",
+				),
+				("js/base.js", "function base() {}\n"),
+				("js/plugin.js", "function plugin() {}\n"),
+			],
+		);
+		for file in ["tags.php", "page.tpl"] {
+			store.get(file);
+		}
+		let tags = file_tags(&store, &index, "page.tpl");
+		let linked = |n: usize| -> Vec<(String, Option<String>)> {
+			tags["tags"][n]["helper_tags"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|t| {
+					(
+						t["local_path"].as_str().unwrap().to_owned(),
+						t["via"].as_str().map(str::to_owned),
+					)
+				})
+				.collect()
+		};
+		// two functions deep: the name of the function it comes through is the one that was called by the caller
+		assert_eq!(
+			linked(0),
+			[
+				("js/base.js".to_owned(), Some("plugin_tags".to_owned())),
+				("js/plugin.js".to_owned(), Some("plugin_tags".to_owned()))
+			],
+			"{tags}"
+		);
+		// the function that writes the tags is not told by anything else
+		assert_eq!(
+			linked(1),
+			[
+				("js/base.js".to_owned(), None),
+				("js/plugin.js".to_owned(), None)
+			]
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn what_is_pushed_from_an_output_buffer_is_said_to_be_captured_output() {
+		let (dir, store, index) = repo(
+			"query-capture",
+			&[
+				(
+					"capture.php",
+					"<?php\nclass C {\n\tpublic static function begin() { ob_start(); }\n\tpublic static function end() {\n\t\t$c = ob_get_clean();\n\t\treturn trim($c);\n\t}\n}\n",
+				),
+				(
+					"page.tpl",
+					"<?php C::begin(); ?>\n<script>\nwork();\n</script>\n<?php $_header['js'][] = C::end(); ?>\n",
+				),
+			],
+		);
+		for file in ["capture.php", "page.tpl"] {
+			store.get(file);
+		}
+		let tags = file_tags(&store, &index, "page.tpl");
+		let call = tags["tags"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|t| t["route"] == "helper_returns_tag")
+			.unwrap();
+		assert_eq!(call["target_reason"]["code"], "captured_output", "{call}");
+		assert_eq!(call["target_reason"]["detail"], "end");
 		let _ = fs::remove_dir_all(&dir);
 	}
 

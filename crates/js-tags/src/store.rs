@@ -8,7 +8,7 @@ use std::{
 	time::UNIX_EPOCH,
 };
 
-use crate::{Config, Reader, Record, analyze};
+use crate::{Config, Forward, Reader, Record, analyze};
 
 /// What is known about one file.
 #[derive(Debug, Clone, Default)]
@@ -19,6 +19,8 @@ pub struct FileScan {
 	pub has_inline: bool,
 	/// the loops that print the arrays of `jsPushArrays`
 	pub readers: Vec<Reader>,
+	/// the functions the functions of the file call
+	pub forwards: Vec<Forward>,
 }
 
 type Stamp = Option<(u128, u64)>;
@@ -73,6 +75,7 @@ impl Store {
 					records: analysis.records,
 					has_inline: analysis.has_inline,
 					readers: analysis.readers,
+					forwards: analysis.forwards,
 				}
 			},
 		));

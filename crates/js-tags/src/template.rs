@@ -21,6 +21,8 @@ pub struct Template {
 	pub text: String,
 	/// the source text of each placeholder, in order
 	pub vars: Vec<String>,
+	/// how each placeholder is written in the file when it is a whole PHP tag (`<?php echo $x; ?>`); the others are shown as `<?= expr ?>`
+	forms: Vec<Option<String>>,
 	/// (offset in `text`, offset in the source file) of the start of each piece
 	map: Vec<(usize, usize)>,
 }
@@ -31,10 +33,11 @@ impl Template {
 		self.text.push_str(s);
 	}
 
-	fn push_island(&mut self, expr: &str, range: std::ops::Range<usize>, prints: bool) {
+	fn push_island(&mut self, expr: &str, source: &str, range: std::ops::Range<usize>, prints: bool) {
 		let start = range.start;
 		self.islands.push(Island { range, prints });
 		self.push_var(expr, start);
+		self.forms[self.vars.len() - 1] = Some(source.to_owned());
 	}
 
 	fn push_var(&mut self, expr: &str, src_off: usize) {
@@ -43,6 +46,7 @@ impl Template {
 		self.text.push_str(&self.vars.len().to_string());
 		self.text.push(CLOSE);
 		self.vars.push(expr.to_owned());
+		self.forms.push(None);
 	}
 
 	/// The offset in the source file of an offset in the text (approximate inside a placeholder).
@@ -66,10 +70,14 @@ impl Template {
 		while let Some(c) = chars.next() {
 			if c == OPEN {
 				let index: String = chars.by_ref().take_while(|&d| d != CLOSE).collect();
-				if let Some(expr) = index.parse::<usize>().ok().and_then(|i| self.vars.get(i)) {
-					out.push_str("<?= ");
-					out.push_str(expr);
-					out.push_str(" ?>");
+				if let Some(i) = index.parse::<usize>().ok().filter(|i| *i < self.vars.len()) {
+					if let Some(written) = self.forms.get(i).and_then(Option::as_deref) {
+						out.push_str(written);
+					} else {
+						out.push_str("<?= ");
+						out.push_str(&self.vars[i]);
+						out.push_str(" ?>");
+					}
 				}
 			} else {
 				out.push(c);
@@ -169,14 +177,14 @@ fn html_template_of_tree(src: &str, tree: &Tree) -> Template {
 			}
 		} else if let Some(start) = island.take() {
 			let (expr, prints) = gap_expr(&src[start..range.end]);
-			t.push_island(&expr, start..range.end, prints);
+			t.push_island(&expr, &src[start..range.end], start..range.end, prints);
 			pos = range.end;
 		}
 	}
 	match island {
 		Some(start) => {
 			let (expr, prints) = gap_expr(&src[start..]);
-			t.push_island(&expr, start..src.len(), prints);
+			t.push_island(&expr, &src[start..], start..src.len(), prints);
 		}
 		None => t.push_lit(&src[pos..], pos),
 	}
@@ -206,7 +214,8 @@ fn html_template_lexical(src: &str) -> Template {
 			.find("?>")
 			.map_or(src.len(), |i| code_start + i);
 		let (expr, prints) = island_expr(&src[code_start..end], short_echo);
-		t.push_island(&expr, open..(end + 2).min(src.len()), prints);
+		let close = (end + 2).min(src.len());
+		t.push_island(&expr, &src[open..close], open..close, prints);
 		pos = (end + 2).min(src.len());
 	}
 	t

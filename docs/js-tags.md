@@ -119,7 +119,8 @@ is the set that needs a rule.
 | `relative_url` | `../js/x.js`: the file is found from the URL of the page that loads it, which is not known here | the relative path |
 | `ambiguous_relative` | a relative URL names several files | the files |
 | `some_candidates_missing` | (`partial`) some of the candidates exist and some do not | the candidates that do not exist |
-| `helper_call` | a helper function returns the tag | the function |
+| `helper_call` | a helper function returns the tag (`helper_tags` has the tags that function writes) | the function |
+| `captured_output` | what is pushed is the output of the page captured since an output buffer was started (`m_capture::end()`, a function that returns `ob_get_clean()`); the tags are the ones written in the page, not by a function | the function |
 | `no_tag_in_expression` | the expression pushed onto an array of `jsPushArrays` holds no tag (a variable that cannot be read) | |
 | `empty` | the URL is empty | |
 | `other` | none of the above fits | the state of the URL |
@@ -280,14 +281,22 @@ tags of all of them). A tag that a function writes belongs to the pages that cal
 that defines it: `PageCache` leaves it out of a page unless the page calls the function. Resolving a call needs every file to have been
 read: the daemon does it before it answers `js_tags` and `page_scripts`, and `js-tags-scan` reads all files first.
 
-Known gaps found by review (not fixed yet):
-- `document.write()` is searched in a fixed 80-byte window, not in the arguments of each call;
-- the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
+A helper that returns what another helper writes (`function plugins() { $all = tags(); ...; return implode(..., $list); }`) is tied to the
+tags of the function it calls: for each function, the calls in its body are read, and a function that writes no tag itself takes the
+tags of the functions it calls (up to three deep). Such a tag has `via`, the function it comes through; it is **what the outer function
+may return**: it can drop, filter or reorder the tags (`array_shift` in the example), and the tool does not read what it does. Only
+the files that also have a tag, a push or an output buffer are read for these calls: a forwarding function in a file with none of them
+is not found. A function that returns `ob_get_clean()` and the like is a **capture**: a call of it is `captured_output`, not `helper_call`.
+
+`src.raw` is the text of the URL as written: a PHP tag that is a whole island (`<?php echo $a['u']; ?>`, `<?= $_root[url] ?>`) is as it
+is in the file. In a tag that PHP writes as a string, each variable is shown as `<?= expr ?>` (the string is not a template).
+
+Known gaps (not fixed yet):
+- the line of a tag in concatenated strings is taken from the first literal.
 
 Not yet:
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
-- a helper that returns what another helper returns (`fGetJqueryAutocompletePluginScriptTags` takes the output of `fGetJqueryAutocompleteScriptTags`);
-  `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.
+- `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.
 - the body of an inline script is not parsed (position and size only).
 
 Library: besides the index,
