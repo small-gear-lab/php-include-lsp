@@ -32,6 +32,8 @@ pub struct Config {
 	pub sample_paths: Vec<String>,
 	/// the `RewriteRule`s of the `.htaccess` files (`jsHtaccess`; by default the one of the web root)
 	pub rewrites: Rewrites,
+	/// URL prefixes (no leading slash) that another system serves, e.g. through a proxy of the web server (`jsProxyPrefixes`)
+	pub proxy_prefixes: Vec<String>,
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -111,6 +113,10 @@ impl Config {
 		Self {
 			root: root.to_owned(),
 			rewrites: Rewrites::load(root, &htaccess),
+			proxy_prefixes: strings(cfg.get("jsProxyPrefixes"))
+				.iter()
+				.map(|p| p.trim_start_matches('/').to_owned())
+				.collect(),
 			web_root,
 			own_hosts: strings(cfg.get("jsOwnHosts")),
 			vars: var_map(cfg.get("jsVars")),

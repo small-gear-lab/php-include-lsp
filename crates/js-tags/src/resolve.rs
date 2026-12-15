@@ -428,6 +428,18 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 		(false, true) => "unresolved",
 		(false, false) => "missing",
 	};
+	if src.local_path.is_none()
+		&& let Some(prefix) = cfg
+			.proxy_prefixes
+			.iter()
+			.find(|p| web.starts_with(p.as_str()))
+	{
+		// the web server hands this part of the site to another system: there is no file to look for here
+		src.target = "proxied";
+		src.note = Some(format!(
+			"{web} is served by another system (jsProxyPrefixes: {prefix})"
+		));
+	}
 	src.search_keys = keys_of(&web);
 	src.web_path = Some(web);
 }
@@ -616,6 +628,8 @@ pub fn classify(src: &Src, cfg: &Config) -> (String, String) {
 		("in-house".to_owned(), "local_path_exists".to_owned())
 	} else if src.own && src.target == "missing" {
 		("unknown".to_owned(), "local_file_not_found".to_owned())
+	} else if src.own && src.target == "proxied" {
+		("unknown".to_owned(), "proxied".to_owned())
 	} else if src.own {
 		("unknown".to_owned(), "unresolved_variable".to_owned())
 	} else {
@@ -854,6 +868,27 @@ mod tests {
 		let cfg = ruled("rewrite-none", "RewriteRule ^other/ other.php\n");
 		let s = run_in(&cfg, "/js/\u{1}0\u{2}.js", &["$x"]);
 		assert_eq!(reason(&s), ("unknown_variable", "$x".to_owned()));
+	}
+
+	#[test]
+	fn a_url_that_another_system_serves_is_proxied_not_missing() {
+		let mut cfg = ruled("proxied", "");
+		cfg.proxy_prefixes = vec!["knowhow/column/".to_owned()];
+		let s = run_in(
+			&cfg,
+			"/knowhow/column/wp-content/themes/jin/js/common.js?ver=5.8",
+			&[],
+		);
+		assert_eq!(s.target, "proxied");
+		assert!(s.note.as_deref().unwrap().contains("jsProxyPrefixes"));
+		// also when a variable follows the prefix
+		let s = run_in(&cfg, "/knowhow/column/\u{1}0\u{2}/a.js", &["$v"]);
+		assert_eq!(s.target, "proxied");
+		// a file that is in the repository is a file, whatever the prefix says
+		cfg.proxy_prefixes = vec!["js/".to_owned()];
+		assert_eq!(run_in(&cfg, "/js/tc/tracking.php", &[]).target, "exists");
+		// ... and a URL outside the prefixes is as before
+		assert_eq!(run_in(&cfg, "/css/none.css", &[]).target, "missing");
 	}
 
 	#[test]

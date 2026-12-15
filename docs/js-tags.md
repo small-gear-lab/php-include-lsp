@@ -98,6 +98,7 @@ Rules are evaluated top to bottom and the first match wins.
 | `exists` | the file is in the repository (also when found as `x.php` for a missing `x.js`, see `route_note`) |
 | `missing` | the URL is of this site and fully known, but no such file is in the repository: a dead reference |
 | `external` | the file is on another host; not checked |
+| `proxied` | the URL is of this site, but its prefix is one that another system serves (`jsProxyPrefixes`): there is no file to look for here |
 | `partial` | the URL has several candidate values (`jsVars` arrays) and only some of the files exist; see `src.candidates` |
 | `unresolved` | the URL has an unknown variable or the helper's result is not visible, so it cannot be told |
 | `inline` | no file |
@@ -176,6 +177,9 @@ Added to the existing `.intelephense-inject.json`:
 - `jsHtaccess`: the `.htaccess` files whose `RewriteRule`s say which file serves a URL that is not a file (repository-relative paths;
   by default `<jsWebRoot>.htaccess`). Only what a rule does to the path is read (see "How a URL is resolved"). The files are read when
   the settings are loaded, so a long-lived process (the daemon) needs a restart after a change.
+- `jsProxyPrefixes`: URL prefixes of the site (no leading slash, e.g. `knowhow/column/`) that the web server hands to another system, such
+  as WordPress or another repository behind a proxy. A URL of the site that has no file and starts with one is `proxied`, not `missing`
+  (a file that exists is still `exists`). The settings of the web server are not read: the prefixes are told here.
 - `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
   `site_scope: "sample"`.
 - `jsClasses`: rules with `name`, `class`, and `host` and/or `path`. The first rule whose fields all match decides.
