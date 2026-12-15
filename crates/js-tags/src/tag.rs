@@ -188,15 +188,33 @@ pub fn scan_tags(text: &str) -> Vec<Hit> {
 	hits
 }
 
-fn floor_boundary(s: &str, mut i: usize) -> usize {
-	i = i.min(s.len());
-	while !s.is_char_boundary(i) {
-		i -= 1;
+/// The arguments of a call: the text from after the `(` at `open` to the matching `)`; quoted strings are skipped.
+/// None when the call does not close.
+const fn call_arguments(text: &str, open: usize) -> Option<Range<usize>> {
+	let bytes = text.as_bytes();
+	let (mut depth, mut i) = (1_usize, open + 1);
+	let mut quote: Option<u8> = None;
+	while i < bytes.len() {
+		match (quote, bytes[i]) {
+			(Some(_), b'\\') => i += 1,
+			(Some(q), c) if c == q => quote = None,
+			(None, c @ (b'"' | b'\'' | b'`')) => quote = Some(c),
+			(None, b'(') => depth += 1,
+			(None, b')') => {
+				depth -= 1;
+				if depth == 0 {
+					return Some(open + 1..i);
+				}
+			}
+			_ => {}
+		}
+		i += 1;
 	}
-	i
+	None
 }
 
-/// `document.write('<script src=...>')` inside the body of an inline script. The offsets are those of the text.
+/// `document.write('<script src=...>')` inside the body of an inline script: the script tags in the arguments of each call.
+/// The offsets are those of the text (the tag takes the place of the call).
 #[must_use]
 pub fn scan_document_write(text: &str, body: &Range<usize>) -> Vec<Hit> {
 	let body_text = &text[body.clone()];
@@ -205,21 +223,23 @@ pub fn scan_document_write(text: &str, body: &Range<usize>) -> Vec<Hit> {
 	while let Some(p) = body_text[pos..].find("document.write") {
 		let at = pos + p;
 		pos = at + "document.write".len();
-		let window_end = floor_boundary(body_text, pos + 80);
-		let Some(q) = body_text[pos..window_end].find("<script") else {
+		let rest = &body_text[pos..];
+		let name_end = pos + if rest.starts_with("ln") { 2 } else { 0 };
+		let open = name_end + body_text[name_end..].len() - body_text[name_end..].trim_start().len();
+		if !body_text[open..].starts_with('(') {
+			continue;
+		}
+		let Some(args) = call_arguments(body_text, open) else {
 			continue;
 		};
-		let tag_at = pos + q;
-		let snippet_end = floor_boundary(body_text, tag_at + 600);
-		let snippet = body_text[tag_at..snippet_end]
-			.replace("\\\"", "\"")
-			.replace("\\'", "'");
-		if let Some(mut hit) = parse_tag(&snippet, 0)
-			&& hit.has_attr("src")
-		{
-			hit.start = body.start + tag_at;
-			hit.end = hit.start;
-			hits.push(hit);
+		// the quotes of the JavaScript string are not those of the attributes
+		let snippet = body_text[args].replace("\\\"", "\"").replace("\\'", "'");
+		for mut hit in scan_tags(&snippet) {
+			if hit.kind == Kind::Script && hit.has_attr("src") {
+				hit.start = body.start + at;
+				hit.end = hit.start;
+				hits.push(hit);
+			}
 		}
 	}
 	hits
@@ -256,6 +276,18 @@ mod tests {
 		let hits = scan_tags(text);
 		assert_eq!(hits.len(), 1);
 		assert_eq!(hits[0].attr("src"), Some("/ie.js"));
+	}
+
+	#[test]
+	fn document_write_is_read_by_the_arguments_of_each_call() {
+		// the first call has no tag; the second has two; the window of the old reading would have taken the wrong one
+		let text = "<script>document.write('x'); document.write('<script src=\"/js/a.js\"><\\/script><script src=\"/js/b.js\"><\\/script>'); var n = (1 + 2); document.writeln ( \"<script src='/js/c.js'><\\/script>\" );</script>";
+		let body = scan_tags(text)[0].body.clone().unwrap();
+		let found: Vec<String> = scan_document_write(text, &body)
+			.iter()
+			.filter_map(|h| h.attr("src").map(str::to_owned))
+			.collect();
+		assert_eq!(found, ["/js/a.js", "/js/b.js", "/js/c.js"]);
 	}
 
 	#[test]
