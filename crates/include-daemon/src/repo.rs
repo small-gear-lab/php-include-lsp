@@ -106,6 +106,9 @@ impl Repo {
 			return;
 		}
 		let started = Instant::now();
+		// while the index is being built its list of files is not complete: what is read now is read again by the next request (a file that
+		// has not changed is not read twice), and the files are all read only once the list is whole
+		let complete = self.is_ready();
 		let files = Self::js_files(&self.index.read().unwrap(), &self.root);
 		let next = AtomicUsize::new(0);
 		thread::scope(|scope| {
@@ -120,11 +123,16 @@ impl Repo {
 				});
 			}
 		});
-		self.js_warm.store(true, Ordering::SeqCst);
+		self.js_warm.store(complete, Ordering::SeqCst);
 		eprintln!(
-			"daemon: {}: script tags read in {:?}",
+			"daemon: {}: script tags read in {:?}{}",
 			self.root,
-			started.elapsed()
+			started.elapsed(),
+			if complete {
+				""
+			} else {
+				" (the index was not ready: they are read again)"
+			}
 		);
 	}
 
