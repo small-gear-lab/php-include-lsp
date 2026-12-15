@@ -496,6 +496,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "js-lsp-proxy"
+version = "0.1.0"
+dependencies = [
+ "js-tags",
+ "lsp-client",
+ "serde_json",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,16 @@
+[package]
+name = "js-lsp-proxy"
+description = "A language server proxy that lets a JavaScript language server (tsc --lsp) read the inline scripts and the scripts of a PHP repository (see docs/js-lsp-proxy.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+js-tags = { path = "../js-tags" }
+lsp-client = { path = "../lsp-client" }
+serde_json = "1.0"
