@@ -123,10 +123,10 @@ Limits of the pages:
   sends a `didChange` for what changed (a file that is gone is closed). It needs no file watcher of the client; `workspace/didChangeWatchedFiles`
   makes the proxy compare at once. A file the client has open is what its changes say: the disk is not read for it.
 - **The scripts a page loads** are in the include graph of the daemon, which reads the disk every few seconds (`PHP_INCLUDE_LSP_POLL`).
-  A template that is saved, or that changed on disk, makes the proxy ask for the pages again **4 seconds later** (on the next request after
+  A file of the page (the daemon tells all of them, `members`: the entry point and everything it includes, not only the files with inline
+  code) that changed on disk, or a template that is saved, makes the proxy ask for the pages again **4 seconds later** (on the next request after
   that): a script that the template loads now is opened in the project of its page, one it does not load any more is closed (unless the client
-  has it open there), and the client is asked to ask for the diagnostics again (`workspace/diagnostic/refresh`). A page that is made again
-  because a template of another page changed is not looked for: only the pages that have the template as a file.
+  has it open there), and the client is asked to ask for the diagnostics again (`workspace/diagnostic/refresh`). Only the pages that have the changed file as a member are made again.
 
 ## Not done yet
 

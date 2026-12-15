@@ -234,7 +234,7 @@ pub fn page_scripts(store: &Store, index: &Index, entry: &str) -> Value {
 	let set = PageCache::new(index, store).page_set(entry);
 	json!({
 		"entry": set.entry, "scripts": set.scripts, "templates": set.templates,
-		"files": set.files, "fuzzy_skipped": set.fuzzy_skipped,
+		"files": set.files, "members": set.members, "fuzzy_skipped": set.fuzzy_skipped,
 	})
 }
 

@@ -104,6 +104,7 @@ impl Pages for RepoPages {
 			entry: entry.to_owned(),
 			scripts: Self::strings(&page["scripts"]),
 			templates: Self::strings(&page["templates"]),
+			members: Self::strings(&page["members"]),
 		})
 	}
 

@@ -52,7 +52,10 @@ pub struct Out {
 pub struct Page {
 	pub entry: String,
 	pub scripts: Vec<String>,
+	/// the files of the page that have inline scripts or event attributes
 	pub templates: Vec<String>,
+	/// every file of the page (the entry point and everything it includes): a change of one of them may change the scripts of the page
+	pub members: Vec<String>,
 }
 
 /// Where the pages come from (the include graph of the repository).
@@ -77,6 +80,8 @@ struct Project {
 	/// the entry point of the page; empty for the project of `--preload`
 	entry: String,
 	files: HashSet<String>,
+	/// every file of the page: what is looked at on disk to know that the page may have other scripts now
+	members: HashSet<String>,
 	/// the page was made from an include index that was still being built: it may lack files
 	provisional: bool,
 }
@@ -265,7 +270,7 @@ impl Proxy {
 			let files: BTreeSet<String> = self
 				.projects
 				.iter()
-				.flat_map(|p| p.files.iter().cloned())
+				.flat_map(|p| p.files.iter().chain(&p.members).cloned())
 				.filter(|rel| !self.buffers.contains_key(rel))
 				.collect();
 			for rel in files {
@@ -313,6 +318,8 @@ impl Proxy {
 			let Some(page) = self.pages.as_mut().and_then(|pages| pages.page_of(&entry)) else {
 				continue;
 			};
+			self.projects[n].members = HashSet::new();
+			self.watch_members(n, &page);
 			let wanted: HashSet<&String> = page.scripts.iter().chain(&page.templates).collect();
 			for rel in &wanted {
 				if !self.projects[n].files.contains(*rel) {
@@ -359,9 +366,19 @@ impl Proxy {
 			dir,
 			entry: entry.to_owned(),
 			files: HashSet::new(),
+			members: HashSet::new(),
 			provisional: false,
 		});
 		self.projects.len() - 1
+	}
+
+	/// The files of the page that are looked at on disk: the first look is the state the page was made from.
+	fn watch_members(&mut self, project: usize, page: &Page) {
+		for rel in &page.members {
+			if self.projects[project].members.insert(rel.clone()) {
+				self.note_disk(rel);
+			}
+		}
 	}
 
 	/// The project of a page, opened with all its files when it is not yet.
@@ -376,6 +393,7 @@ impl Proxy {
 			entry,
 		);
 		self.projects[n].provisional = provisional;
+		self.watch_members(n, &page);
 		for rel in page.scripts.iter().chain(&page.templates) {
 			self.open_in_project(n, rel, out);
 		}
@@ -540,6 +558,7 @@ impl Proxy {
 			let entry = self.projects[n].entry.clone();
 			let page = self.pages.as_mut().and_then(|pages| pages.page_of(&entry));
 			if let Some(page) = page {
+				self.watch_members(n, &page);
 				for rel in page.scripts.iter().chain(&page.templates) {
 					if !self.projects[n].files.contains(rel) {
 						self.open_in_project(n, rel, &mut out);
@@ -819,6 +838,7 @@ mod tests {
 			entry: entry.to_owned(),
 			scripts: scripts.iter().map(|s| (*s).to_owned()).collect(),
 			templates: templates.iter().map(|s| (*s).to_owned()).collect(),
+			members: Vec::new(),
 		}
 	}
 
@@ -1199,6 +1219,45 @@ mod tests {
 		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": path_to_uri(&repo.join("tpl/a.tpl"))}}}));
 		proxy.settle = Duration::ZERO;
 		let out = proxy.from_client(definition_request(4, "tpl/a.tpl", &repo));
+		let closed = sent(&out, "textDocument/didClose");
+		assert!(
+			closed.iter().any(|(u, _)| u.ends_with("/js/a.js")),
+			"{closed:?}"
+		);
+	}
+
+	#[test]
+	fn a_file_of_the_page_that_has_no_script_makes_the_page_be_asked_again_when_it_changes_on_disk() {
+		let (mut proxy, repo, control) = paged_with_control("members");
+		proxy.disk_interval = Duration::ZERO;
+		proxy.settle = Duration::ZERO;
+		// the entry point loads the script by a tag and has no inline code: it is a member of the page, and not one of its templates
+		fs::write(repo.join("a.php"), "<script src=\"/js/a.js\"></script>\n").unwrap();
+		let mut first = page("a.php", &["js/a.js"], &["tpl/a.tpl"]);
+		first.members = vec!["a.php".to_owned(), "tpl/a.tpl".to_owned()];
+		control.pages.lock().unwrap()[0] = first.clone();
+		proxy.from_client(did_open(
+			&repo,
+			"tpl/a.tpl",
+			"<script>\nchart();\n</script>\n",
+		));
+		let out = proxy.from_client(definition_request(2, "tpl/a.tpl", &repo));
+		nothing_sent(&out, "textDocument/didOpen");
+		// the entry point loads the other script now (the daemon has read it)
+		fs::write(
+			repo.join("a.php"),
+			"<script src=\"/js/b.js\"></script>\n// changed\n",
+		)
+		.unwrap();
+		let mut second = page("a.php", &["js/b.js"], &["tpl/a.tpl"]);
+		second.members = first.members;
+		control.pages.lock().unwrap()[0] = second;
+		let out = proxy.from_client(definition_request(3, "tpl/a.tpl", &repo));
+		let opened = sent(&out, "textDocument/didOpen");
+		assert!(
+			opened.iter().any(|(u, _)| u.ends_with("/js/b.js")),
+			"{opened:?}"
+		);
 		let closed = sent(&out, "textDocument/didClose");
 		assert!(
 			closed.iter().any(|(u, _)| u.ends_with("/js/a.js")),

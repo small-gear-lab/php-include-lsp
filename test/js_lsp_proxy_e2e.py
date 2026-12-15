@@ -22,7 +22,7 @@ if not TSC:
 
 # the daemon of the pages runs in a directory of its own, with a slow build so that a question can come while it is being built
 RUN = os.path.realpath(tempfile.mkdtemp())
-ENV = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(RUN, 'run'), PHP_INCLUDE_LSP_IDLE='60', PHP_INCLUDE_LSP_BUILD_DELAY_MS='300')
+ENV = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(RUN, 'run'), PHP_INCLUDE_LSP_IDLE='60', PHP_INCLUDE_LSP_BUILD_DELAY_MS='300', PHP_INCLUDE_LSP_POLL='1')
 os.makedirs(ENV['XDG_RUNTIME_DIR'])
 
 repo = os.path.realpath(tempfile.mkdtemp())
@@ -181,6 +181,19 @@ shown = proxy.request('workspace/executeCommand', {'command': 'js-lsp-proxy.page
 check('pages: the template belongs to both pages', shown and shown['entries'] == ['index.php', 'other_index.php'], shown)
 found = proxy.locations('textDocument/definition', 'tpl/page.tpl', inline_at)
 check('pages: the first page is shown: only its own script defines the function', found == [('js/lib.js', 0, 9)], found)
+# the page changes on disk: the entry point loads the other script now. The daemon reads it within a second, and the proxy asks again after 4 s
+index_text = open(os.path.join(repo, 'index.php')).read()
+write('index.php', index_text.replace('/js/lib.js', '/js/other.js'))
+found, waited = None, 0
+while waited < 30:
+    found = sorted((loc['uri'].replace('file://' + repo + '/', ''), loc['range']['start']['line'], loc['range']['start']['character'])
+                   for loc in (proxy.request('textDocument/definition', {'textDocument': {'uri': 'file://' + os.path.join(repo, 'tpl/page.tpl')}, 'position': inline_at}) or []))
+    if found == [('js/other.js', 0, 9)]:
+        break
+    time.sleep(1)
+    waited += 1
+check('pages: a template of the page that changed on disk makes the page be made again (the daemon\'s answer)', found == [('js/other.js', 0, 9)], (found, waited))
+write('index.php', index_text)
 proxy.request('workspace/executeCommand', {'command': 'js-lsp-proxy.setPage', 'arguments': ['other_index.php']})
 found = proxy.locations('textDocument/definition', 'tpl/page.tpl', attribute_at)
 check('pages: after choosing the other page the other script defines it', found == [('js/other.js', 0, 9)], found)
