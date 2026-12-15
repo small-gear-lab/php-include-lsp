@@ -500,9 +500,11 @@ dependencies = [
 name = "js-lsp-proxy"
 version = "0.1.0"
 dependencies = [
+ "include-client",
  "js-tags",
  "lsp-client",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

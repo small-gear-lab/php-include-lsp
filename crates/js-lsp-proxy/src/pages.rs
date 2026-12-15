@@ -1,134 +1,119 @@
-//! The pages of a repository, from the include graph of `include-index` and the scripts that `js-tags` finds.
+//! The pages of a repository, asked of the resident daemon (the include index is the one the PHP proxy and the MCP tools share).
 //!
-//! The graph is built when the first page is asked for (a few seconds for a large repository), not at the start.
+//! While the daemon is still building the index its answers are provisional (`meta.provisional`): the proxy says so (see
+//! `Pages::provisional`) and asks again when the index is ready.
 
 use std::{
-	collections::{BTreeSet, HashMap},
 	path::{Path, PathBuf},
+	sync::Arc,
+	time::Duration,
 };
 
-use js_tags::{Config, Index, PageCache, ReachCache, Store};
+use include_client::Client;
+use serde_json::{Value, json};
+use tokio::runtime::{Builder, Runtime};
 
-use crate::{
-	mirror::is_template,
-	proxy::{Page, Pages},
-};
+use crate::proxy::{Page, Pages};
 
-/// The most entry points that are listed for a script.
-const MAX_ENTRIES: usize = 20;
+/// How long a request waits for an index that is being built, before it is answered from what is there.
+pub const READY_WAIT: Duration = Duration::from_secs(1);
 
-struct Built {
-	store: &'static Store,
-	index: &'static Index,
-	pages: PageCache<'static>,
-	reach: ReachCache<'static>,
-	/// script -> the files that load it; read from the whole repository when a script is asked about
-	loaders: Option<HashMap<String, Vec<String>>>,
-}
-
-#[derive(Default)]
 pub struct RepoPages {
 	repo: PathBuf,
-	built: Option<Built>,
+	client: Arc<Client>,
+	runtime: Runtime,
+	ready_wait: Duration,
+	/// the progress `(done, total)` of the index when the last answer came from one that is being built
+	provisional: Option<(u64, u64)>,
 }
 
 impl RepoPages {
+	/// # Panics
+	///
+	/// Panics if the runtime of the client cannot be created.
 	#[must_use]
-	pub fn new() -> Self {
-		Self::default()
-	}
-
-	fn built(&mut self) -> &mut Built {
-		let repo = &self.repo;
-		self.built.get_or_insert_with(|| {
-			let root = repo.to_string_lossy().into_owned();
-			let cfg = Config::load(&format!("{root}/x")).unwrap_or_else(|| Config {
-				root: root.clone(),
-				..Config::default()
-			});
-			// the index lives as long as the proxy does
-			let store: &'static Store = Box::leak(Box::new(Store::new(cfg)));
-			let mut index = Index::new(&store.cfg().root);
-			index.build();
-			let index: &'static Index = Box::leak(Box::new(index));
-			Built {
-				store,
-				index,
-				pages: PageCache::new(index, store),
-				reach: ReachCache::new(index),
-				loaders: None,
-			}
-		})
-	}
-}
-
-impl Built {
-	fn loaders_of(&mut self, script: &str) -> Vec<String> {
-		if self.loaders.is_none() {
-			let root = format!("{}/", self.store.cfg().root);
-			let mut map: HashMap<String, Vec<String>> = HashMap::new();
-			for file in self.index.list_files() {
-				let Some(rel) = file.strip_prefix(&root) else {
-					continue;
-				};
-				for record in &self.store.get(rel).records {
-					if let Some(path) = record.src.as_ref().and_then(|s| s.local_path.clone()) {
-						let sites = map.entry(path).or_default();
-						if !sites.iter().any(|s| s == rel) {
-							sites.push(rel.to_owned());
-						}
-					}
-				}
-			}
-			self.loaders = Some(map);
+	pub fn new(client: Arc<Client>, ready_wait: Duration) -> Self {
+		Self {
+			repo: PathBuf::new(),
+			client,
+			runtime: Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.expect("the runtime starts"),
+			ready_wait,
+			provisional: None,
 		}
-		self
-			.loaders
-			.as_ref()
-			.and_then(|map| map.get(script))
-			.cloned()
-			.unwrap_or_default()
 	}
 
-	/// The entry points of a file: the pages above a template, the pages of the files that load a script.
-	fn entries_of(&mut self, rel: &str) -> Vec<String> {
-		let sources = if is_template(Path::new(rel)) {
-			vec![rel.to_owned()]
-		} else {
-			self.loaders_of(rel)
-		};
-		let mut entries = BTreeSet::new();
-		for source in sources {
-			let reach = self.reach.reach(&source);
-			if reach.pages == 0 {
-				entries.insert(source);
-			}
-			entries.extend(reach.entries);
-		}
-		entries.into_iter().take(MAX_ENTRIES).collect()
+	/// One request about a repository-relative file; None when the daemon cannot answer (no mapping file, no daemon).
+	fn ask(&mut self, method: &str, rel: &str) -> Option<Value> {
+		let path = self.repo.join(rel).to_string_lossy().into_owned();
+		let (client, wait) = (Arc::clone(&self.client), self.ready_wait);
+		let reply = self.runtime.block_on(async move {
+			client
+				.call(
+					"wait",
+					json!({"path": path, "timeout": wait.as_secs_f64()}),
+					wait + Duration::from_secs(10),
+				)
+				.await?;
+			client
+				.call(method, json!({"path": path}), Duration::from_secs(120))
+				.await
+		});
+		let reply = reply.ok()?;
+		self.provisional = reply.provisional().then(|| reply.progress());
+		Some(reply.result)
+	}
+
+	fn strings(value: &Value) -> Vec<String> {
+		value
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|v| v.as_str().map(str::to_owned))
+			.collect()
 	}
 }
 
 impl Pages for RepoPages {
 	fn start(&mut self, repo: &Path) {
 		repo.clone_into(&mut self.repo);
+		// the daemon starts indexing at once, before the first question
+		let (client, folder) = (
+			Arc::clone(&self.client),
+			repo.to_string_lossy().into_owned(),
+		);
+		let _ = self.runtime.block_on(async move {
+			client
+				.call("open", json!({"folder": folder}), Duration::from_secs(30))
+				.await
+		});
 	}
 
 	fn page_for(&mut self, rel: &str) -> Option<Page> {
-		let entry = self.built().entries_of(rel).into_iter().next()?;
+		let entry = Self::strings(&self.ask("js_entries", rel)?["entries"])
+			.into_iter()
+			.next()?;
 		self.page_of(&entry)
 	}
 
 	fn page_of(&mut self, entry: &str) -> Option<Page> {
-		let set = self.built().pages.page_set(entry);
+		let page = self.ask("page_scripts", entry)?;
 		Some(Page {
-			entry: set.entry,
-			scripts: set.scripts,
-			templates: set.templates,
+			entry: entry.to_owned(),
+			scripts: Self::strings(&page["scripts"]),
+			templates: Self::strings(&page["templates"]),
 		})
 	}
 
 	fn entries_of(&mut self, rel: &str) -> Vec<String> {
-		self.built().entries_of(rel)
+		self
+			.ask("js_entries", rel)
+			.map_or_else(Vec::new, |reply| Self::strings(&reply["entries"]))
+	}
+
+	fn provisional(&mut self) -> Option<(u64, u64)> {
+		self.provisional
 	}
 }

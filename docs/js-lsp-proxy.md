@@ -89,20 +89,35 @@ The commands (`workspace/executeCommand`, answered by the proxy, not by the serv
 | `js-lsp-proxy.setPage` | `[entry]` (a repository-relative path or a uri; `""` clears the choice) | `{"page": entry}` |
 | `js-lsp-proxy.pages` | `[file]` (a uri or a path) | `{"entries": [...], "shown": entry or null, "chosen": entry or null}` |
 
+Where the pages come from: the include graph is the one of the resident daemon of php-include-lsp (the same index as the PHP proxy
+and the MCP tools use; it is started on demand and starts indexing the repository when the client starts). The proxy asks it for the
+entry points of a file (`js_entries`) and for the scripts of a page (`page_scripts`).
+
+**Provisional answers.** While the daemon is still building the index, its answers are provisional (`meta.provisional`), as for the
+PHP side: a page may lack files, and a template that nothing is known to include is taken as its own page. A question waits up to
+`JS_LSP_PROXY_READY_WAIT` seconds (default 1) for the index, then it is answered from what is there, and:
+
+- the diagnostics of the documents that are shown in a provisional page carry a hint on the first line (severity Hint, source
+  `js-lsp-proxy`: "[provisional: the include index is still being built (3000 of 14000 files read), ...]"), both in the answers to
+  `textDocument/diagnostic` and in `publishDiagnostics`;
+- when the index is ready the pages are made again with all their files, the page of a file may be another one, and the client is
+  asked to ask for the diagnostics again (`workspace/diagnostic/refresh`); the hint is gone then.
+
+The answers to definition and references carry no mark (LSP has no place for one): the hint of the diagnostics and the log tell. The
+language server itself needs no such mark: `tsc` (7.0.2) holds a request until its project is loaded, and does not report progress.
+
 Limits of the pages:
 
 - the workspace of the client must be the repository that has the mapping file (`.intelephense-inject.json`): the paths of the include
   graph and of the client have to be the same;
 - every include is followed, also the ones in the branches of an `if`: a page may get more scripts than it runs;
 - an include with a variable is not followed (it is counted in `PageSet::fuzzy_skipped`);
-- the include graph is built when the first page is asked for (about 6 seconds for mansion-review.jp);
 - `workspace/symbol` is asked of the server as a whole, so it lists the symbols of every project that is open.
 
 ## Not done yet
 
 - scripts that are written by a PHP string (`$_header['js'][] = '<script>...'`) are not part of the virtual document,
 - incremental text synchronization (the client is asked to send the whole text),
-- waiting for the project to be loaded: a request that comes too early gets an empty answer (the test repeats it),
 - the server is not told that a script it has open changed on disk (only what the client sends),
 - the includes in the branches of an `if` are not told apart.
 

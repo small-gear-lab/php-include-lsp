@@ -4,10 +4,13 @@
 * `--preload js`: one project with every script. A function of a script is found from the inline script and from an event
   attribute of a template, and the positions are those of the template.
 * `--pages`: one project for each page. Two scripts define the same global; the page that loads one of them is shown that one,
-  and the client can choose the other page with `js-lsp-proxy.setPage`.
+  and the client can choose the other page with `js-lsp-proxy.setPage`. The pages come from the resident daemon (started on demand,
+  in a private runtime directory here).
+* `--pages` while the daemon is still building the include index (a slow build of a larger repository): the diagnostics carry a
+  hint that says the answer is provisional; when the index is ready the client is asked to ask again, and the page is complete.
 
 Needs `tsc` of TypeScript 7: `JS_LSP_TSC=/path/to/tsc` (or `tsc` in PATH); without it the test is skipped.
-Run `cargo build --release -p js-lsp-proxy` first."""
+Run `cargo build --release --workspace` first (the daemon is a binary of its own)."""
 import json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +19,11 @@ TSC = os.environ.get('JS_LSP_TSC') or shutil.which('tsc')
 if not TSC:
     print('skipped: no tsc (set JS_LSP_TSC)')
     sys.exit(0)
+
+# the daemon of the pages runs in a directory of its own, with a slow build so that a question can come while it is being built
+RUN = os.path.realpath(tempfile.mkdtemp())
+ENV = dict(os.environ, XDG_RUNTIME_DIR=os.path.join(RUN, 'run'), PHP_INCLUDE_LSP_IDLE='60', PHP_INCLUDE_LSP_BUILD_DELAY_MS='300')
+os.makedirs(ENV['XDG_RUNTIME_DIR'])
 
 repo = os.path.realpath(tempfile.mkdtemp())
 for d in ('js', 'tpl'):
@@ -40,9 +48,10 @@ subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
 
 
 class Proxy:
-    def __init__(self, *args):
+    def __init__(self, *args, root=None, **env):
+        self.root = root or repo
         self.mirror = tempfile.mkdtemp()
-        self.p = subprocess.Popen([BIN, '--server', TSC, '--mirror', self.mirror, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen([BIN, '--server', TSC, '--mirror', self.mirror, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(ENV, **env))
         self.replies, self.notes, self.id = queue.Queue(), [], 0
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -62,6 +71,8 @@ class Proxy:
                 self.replies.put(msg)
             else:
                 self.notes.append(msg)
+                if 'id' in msg:  # a request of the proxy (workspace/diagnostic/refresh): answered
+                    self.send({'jsonrpc': '2.0', 'id': msg['id'], 'result': None})
 
     def send(self, obj):
         body = json.dumps(obj).encode()
@@ -81,17 +92,17 @@ class Proxy:
                 return msg.get('result')
         return None
 
-    def start(self):
-        init = self.request('initialize', {'processId': os.getpid(), 'rootUri': 'file://' + repo, 'capabilities': {}})
+    def start(self, settle=3):
+        init = self.request('initialize', {'processId': os.getpid(), 'rootUri': 'file://' + self.root, 'capabilities': {}})
         self.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
-        time.sleep(3)  # what is preloaded is opened after `initialized`
+        time.sleep(settle)  # what is preloaded is opened after `initialized`
         return init
 
     def open(self, rel, text):
-        self.send({'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': 'file://' + os.path.join(repo, rel), 'languageId': 'php', 'version': 1, 'text': text}}})
+        self.send({'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': 'file://' + os.path.join(self.root, rel), 'languageId': 'php', 'version': 1, 'text': text}}})
 
     def locations(self, method, rel, position, extra=None):
-        params = {'textDocument': {'uri': 'file://' + os.path.join(repo, rel)}, 'position': position}
+        params = {'textDocument': {'uri': 'file://' + os.path.join(self.root, rel)}, 'position': position}
         params.update(extra or {})
         result = None
         for _ in range(8):
@@ -99,7 +110,11 @@ class Proxy:
             if result:
                 break
             time.sleep(1.5)
-        return sorted((loc['uri'].replace('file://' + repo + '/', ''), loc['range']['start']['line'], loc['range']['start']['character']) for loc in (result or []))
+        return sorted((loc['uri'].replace('file://' + self.root + '/', ''), loc['range']['start']['line'], loc['range']['start']['character']) for loc in (result or []))
+
+    def diagnostics(self, rel):
+        result = self.request('textDocument/diagnostic', {'textDocument': {'uri': 'file://' + os.path.join(self.root, rel)}})
+        return (result or {}).get('items', [])
 
     def stop(self):
         self.p.stdin.close()
@@ -153,5 +168,44 @@ found = proxy.locations('textDocument/definition', 'tpl/page.tpl', attribute_at)
 check('pages: after choosing the other page the other script defines it', found == [('js/other.js', 0, 9)], found)
 proxy.stop()
 
-shutil.rmtree(repo, ignore_errors=True)
+# ---- the daemon is still building the include index ----
+slow = os.path.realpath(tempfile.mkdtemp())
+for d in ('js', 'tpl'):
+    os.makedirs(os.path.join(slow, d))
+open(os.path.join(slow, '.intelephense-inject.json'), 'w').write('{}')
+open(os.path.join(slow, 'js/lib.js'), 'w').write('function show_chart(id) {\n\treturn id;\n}\n')
+open(os.path.join(slow, 'tpl/page.tpl'), 'w').write(tpl)
+# the page loads the script itself, outside the template: the template alone does not know it
+open(os.path.join(slow, 'index.php'), 'w').write('<?php include __DIR__ . "/tpl/page.tpl";\n?><script src="/js/lib.js"></script>\n')
+for i in range(1500):  # many files: the build takes seconds with the delay of the test (a batch of 64 files, 0.3 s)
+    open(os.path.join(slow, 'f%d.php' % i), 'w').write('<?php\n$v = 1;\n')
+subprocess.run(['git', 'init', '-q'], cwd=slow, check=True)
+
+proxy = Proxy('--pages', root=slow, JS_LSP_PROXY_READY_WAIT='0.05')
+proxy.start(settle=0)  # ask while the index is built
+proxy.open('tpl/page.tpl', tpl)
+early = proxy.diagnostics('tpl/page.tpl')
+hint = [d for d in early if d.get('source') == 'js-lsp-proxy']
+check('provisional: a question while the index is built gets the hint', len(hint) == 1 and 'provisional' in hint[0]['message'], early)
+end = time.time() + 40
+refresh = None
+while time.time() < end and not refresh:
+    refresh = next((n for n in proxy.notes if n.get('method') == 'workspace/diagnostic/refresh'), None)
+    time.sleep(0.3)
+check('provisional: the client is asked to ask again when the index is ready', refresh is not None)
+late = proxy.diagnostics('tpl/page.tpl')
+check('provisional: the hint is gone', not [d for d in late if d.get('source') == 'js-lsp-proxy'], late)
+found = proxy.locations('textDocument/definition', 'tpl/page.tpl', inline_at)
+check('provisional: the page is complete (the script that only the page loads is found)', found == [('js/lib.js', 0, 9)], found)
+proxy.stop()
+
+try:  # the daemon of the test
+    os.environ.update(ENV)
+    sys.path.insert(0, here)
+    import daemon_client
+    daemon_client.call('shutdown')
+except Exception:
+    pass
+for d in (repo, slow, RUN):
+    shutil.rmtree(d, ignore_errors=True)
 sys.exit(1 if fails else 0)

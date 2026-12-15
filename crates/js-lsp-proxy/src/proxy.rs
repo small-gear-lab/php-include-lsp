@@ -24,6 +24,9 @@ use crate::{
 };
 
 /// The commands the client can run with `workspace/executeCommand`.
+/// The ids of the requests that the proxy makes itself (the answers of the client are not for the server).
+const OWN_ID: &str = "js-lsp-proxy-";
+
 pub const SET_PAGE: &str = "js-lsp-proxy.setPage";
 pub const PAGES: &str = "js-lsp-proxy.pages";
 
@@ -32,6 +35,8 @@ pub const PAGES: &str = "js-lsp-proxy.pages";
 pub struct Out {
 	pub to_server: Vec<Value>,
 	pub to_client: Vec<Value>,
+	/// the answers were made from an include index that is still being built: call `Proxy::index_ready` when it is ready
+	pub wait_ready: bool,
 }
 
 /// One page: an entry point and the files whose scripts and inline code its browser runs. Paths are repository-relative.
@@ -52,6 +57,10 @@ pub trait Pages: Send {
 	fn page_of(&mut self, entry: &str) -> Option<Page>;
 	/// The entry points a file belongs to.
 	fn entries_of(&mut self, rel: &str) -> Vec<String>;
+	/// `(done, total)` of the include index when the last answers came from one that is still being built.
+	fn provisional(&mut self) -> Option<(u64, u64)> {
+		None
+	}
 }
 
 /// One project of the mirror: a directory, what it is for, and the files that are open in it.
@@ -60,6 +69,8 @@ struct Project {
 	/// the entry point of the page; empty for the project of `--preload`
 	entry: String,
 	files: HashSet<String>,
+	/// the page was made from an include index that was still being built: it may lack files
+	provisional: bool,
 }
 
 pub struct Proxy {
@@ -77,6 +88,11 @@ pub struct Proxy {
 	/// the entry point the client chose with `SET_PAGE`
 	context: Option<String>,
 	versions: HashMap<String, i64>,
+	/// `(done, total)` of the include index while the pages are made from one that is being built
+	provisional: Option<(u64, u64)>,
+	/// the requests for diagnostics that have not been answered: the id (as text) and the project
+	pulls: HashMap<String, usize>,
+	refreshes: u64,
 }
 
 const TSCONFIG: &str = r#"{ "compilerOptions": { "allowJs": true, "checkJs": true, "noEmit": true, "target": "es2015" }, "include": ["**/*.js"] }
@@ -122,6 +138,9 @@ impl Proxy {
 			active: HashMap::new(),
 			context: None,
 			versions: HashMap::new(),
+			provisional: None,
+			pulls: HashMap::new(),
+			refreshes: 0,
 		}
 	}
 
@@ -196,6 +215,7 @@ impl Proxy {
 			dir,
 			entry: entry.to_owned(),
 			files: HashSet::new(),
+			provisional: false,
 		});
 		self.projects.len() - 1
 	}
@@ -206,10 +226,12 @@ impl Proxy {
 			return Some(n);
 		}
 		let page = self.pages.as_mut()?.page_of(entry)?;
+		let provisional = self.note_provisional(out);
 		let n = self.new_project(
 			self.mirror_root.join(format!("p{}", self.projects.len())),
 			entry,
 		);
+		self.projects[n].provisional = provisional;
 		for rel in page.scripts.iter().chain(&page.templates) {
 			self.open_in_project(n, rel, out);
 		}
@@ -328,10 +350,82 @@ impl Proxy {
 		}
 	}
 
+	/// The repository of the client (known after `initialize`).
+	#[must_use]
+	pub fn repo(&self) -> Option<&Path> {
+		self.mirror.as_ref().map(|m| m.repo.as_path())
+	}
+
+	/// Whether the pages are being made from an include index that is still being built; asks to be told when it is ready.
+	fn note_provisional(&mut self, out: &mut Out) -> bool {
+		let progress = self.pages.as_mut().and_then(|pages| pages.provisional());
+		if progress.is_some() {
+			self.provisional = progress;
+			out.wait_ready = true;
+		}
+		progress.is_some()
+	}
+
+	/// The hint that is added to the diagnostics of a document that is shown in a provisional project (the PHP proxy does the same
+	/// for its answers that are made while the include index is built).
+	fn provisional_hint(&self) -> Value {
+		let read = self.provisional.map_or_else(String::new, |(done, total)| {
+			format!(" ({done} of {total} files read)")
+		});
+		json!({
+			"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+			"severity": 4,
+			"source": "js-lsp-proxy",
+			"message": format!("[provisional: the include index is still being built{read}, so the scripts of this page may be incomplete; this is made again when it is ready]"),
+		})
+	}
+
+	/// The include index is ready: the pages that were made while it was built are made again with all their files, and the client
+	/// is asked to ask for the diagnostics again (now without the hint).
+	pub fn index_ready(&mut self) -> Out {
+		let mut out = Out::default();
+		self.provisional = None;
+		let stale: Vec<usize> = (0..self.projects.len())
+			.filter(|&n| self.projects[n].provisional)
+			.collect();
+		if stale.is_empty() {
+			return out;
+		}
+		for n in stale {
+			self.projects[n].provisional = false;
+			let entry = self.projects[n].entry.clone();
+			let page = self.pages.as_mut().and_then(|pages| pages.page_of(&entry));
+			if let Some(page) = page {
+				for rel in page.scripts.iter().chain(&page.templates) {
+					if !self.projects[n].files.contains(rel) {
+						self.open_in_project(n, rel, &mut out);
+					}
+				}
+			}
+			self.projects[n].provisional = self.note_provisional(&mut out);
+		}
+		// the page of a file may be another one now that the whole include graph is known
+		self.refresh_active(&mut out);
+		self.refreshes += 1;
+		out.to_client.push(json!({
+			"jsonrpc": "2.0",
+			"id": format!("{OWN_ID}{}", self.refreshes),
+			"method": "workspace/diagnostic/refresh",
+		}));
+		out
+	}
+
 	/// A message of the client; the result is what goes to the server (and what the proxy answers to the client itself).
 	pub fn from_client(&mut self, mut message: Value) -> Out {
 		let method = message["method"].as_str().unwrap_or("").to_owned();
 		let mut out = Out::default();
+		if method.is_empty()
+			&& message["id"]
+				.as_str()
+				.is_some_and(|id| id.starts_with(OWN_ID))
+		{
+			return out; // the answer of the client to a request of the proxy
+		}
 		if method == "initialize" {
 			self.initialize_id = message.get("id").cloned();
 			self.start(&mut message);
@@ -404,6 +498,11 @@ impl Proxy {
 					&& let Some(n) = self.project_for(&rel, &mut out)
 				{
 					self.active.insert(rel.clone(), n);
+					if method == "textDocument/diagnostic"
+						&& let Some(id) = message.get("id")
+					{
+						self.pulls.insert(id.to_string(), n);
+					}
 					if let Some(mirror_uri) = self.mirror_uri(n, &rel) {
 						message["params"]["textDocument"]["uri"] = json!(mirror_uri);
 					}
@@ -462,9 +561,23 @@ impl Proxy {
 				Some((n, rel))
 			});
 			match known {
-				Some((n, rel)) if self.active.get(&rel) == Some(&n) => {}
+				Some((n, rel)) if self.active.get(&rel) == Some(&n) => {
+					if self.projects[n].provisional
+						&& let Some(items) = message["params"]["diagnostics"].as_array_mut()
+					{
+						items.push(self.provisional_hint());
+					}
+				}
 				_ => return out,
 			}
+		}
+		if !has_method
+			&& has_id
+			&& let Some(n) = self.pulls.remove(&message["id"].to_string())
+			&& self.projects.get(n).is_some_and(|p| p.provisional)
+			&& let Some(items) = message["result"]["items"].as_array_mut()
+		{
+			items.push(self.provisional_hint());
 		}
 		if let Some(mirror) = &self.mirror {
 			mirror.rewrite_to_real(&mut message);
@@ -491,7 +604,9 @@ mod tests {
 
 	/// Pages made of a list: the page a file is in is the first page that lists it.
 	struct FakePages {
-		pages: Vec<Page>,
+		pages: Arc<Mutex<Vec<Page>>>,
+		/// `(done, total)` while the include index is being built
+		provisional: Arc<Mutex<Option<(u64, u64)>>>,
 		asked: Arc<Mutex<Vec<String>>>,
 	}
 
@@ -500,20 +615,33 @@ mod tests {
 			self.asked.lock().unwrap().push(rel.to_owned());
 			self
 				.pages
+				.lock()
+				.unwrap()
 				.iter()
 				.find(|p| p.entry == rel || p.scripts.iter().chain(&p.templates).any(|f| f == rel))
 				.cloned()
 		}
 		fn page_of(&mut self, entry: &str) -> Option<Page> {
-			self.pages.iter().find(|p| p.entry == entry).cloned()
+			self
+				.pages
+				.lock()
+				.unwrap()
+				.iter()
+				.find(|p| p.entry == entry)
+				.cloned()
 		}
 		fn entries_of(&mut self, rel: &str) -> Vec<String> {
 			self
 				.pages
+				.lock()
+				.unwrap()
 				.iter()
 				.filter(|p| p.scripts.iter().chain(&p.templates).any(|f| f == rel))
 				.map(|p| p.entry.clone())
 				.collect()
+		}
+		fn provisional(&mut self) -> Option<(u64, u64)> {
+			*self.provisional.lock().unwrap()
 		}
 	}
 
@@ -535,8 +663,19 @@ mod tests {
 		}
 	}
 
+	/// What a test changes in the pages while the proxy runs.
+	struct Control {
+		pages: Arc<Mutex<Vec<Page>>>,
+		provisional: Arc<Mutex<Option<(u64, u64)>>>,
+	}
+
 	/// A repository on disk with two pages that define the same global in different scripts.
 	fn paged(name: &str) -> (Proxy, PathBuf) {
+		let (proxy, repo, _) = paged_with_control(name);
+		(proxy, repo)
+	}
+
+	fn paged_with_control(name: &str) -> (Proxy, PathBuf, Control) {
 		let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 			.join("../../target/js-lsp-proxy-tests")
 			.join(name);
@@ -549,16 +688,21 @@ mod tests {
 		fs::write(repo.join("tpl/a.tpl"), "<script>\nchart();\n</script>\n").unwrap();
 		fs::write(repo.join("tpl/b.tpl"), "<a onclick=\"chart()\">x</a>\n").unwrap();
 		let repo = repo.canonicalize().unwrap();
-		let pages = FakePages {
-			pages: vec![
+		let control = Control {
+			pages: Arc::new(Mutex::new(vec![
 				page("a.php", &["js/a.js"], &["tpl/a.tpl"]),
 				page("b.php", &["js/b.js"], &["tpl/b.tpl"]),
-			],
+			])),
+			provisional: Arc::default(),
+		};
+		let pages = FakePages {
+			pages: Arc::clone(&control.pages),
+			provisional: Arc::clone(&control.provisional),
 			asked: Arc::default(),
 		};
 		let mut proxy = Proxy::new(dir.join("mirror"), Vec::new(), Some(Box::new(pages)));
 		proxy.from_client(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&repo), "capabilities": {}}}));
-		(proxy, repo)
+		(proxy, repo, control)
 	}
 
 	#[test]
@@ -772,5 +916,120 @@ mod tests {
 		);
 		let other = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": format!("{mirror}/p1/js/a.js"), "diagnostics": []}}));
 		assert_eq!(other.to_client, Vec::<Value>::new());
+	}
+
+	fn pull_request(id: i64, rel: &str, repo: &Path) -> Value {
+		json!({"jsonrpc": "2.0", "id": id, "method": "textDocument/diagnostic", "params": {
+			"textDocument": {"uri": path_to_uri(&repo.join(rel))}}})
+	}
+
+	fn pull_answer(id: i64) -> Value {
+		json!({"jsonrpc": "2.0", "id": id, "result": {"kind": "full", "items": [{"message": "from the server"}]}})
+	}
+
+	#[test]
+	fn the_diagnostics_of_a_document_say_when_its_page_is_provisional() {
+		let (mut proxy, repo, control) = paged_with_control("provisional");
+		*control.provisional.lock().unwrap() = Some((30, 100));
+		let out = proxy.from_client(pull_request(5, "tpl/b.tpl", &repo));
+		assert!(
+			out.wait_ready,
+			"the proxy asks to be told when the index is ready"
+		);
+		let back = proxy.from_server(pull_answer(5));
+		let items = back.to_client[0]["result"]["items"].as_array().unwrap();
+		assert_eq!(items.len(), 2);
+		assert_eq!(items[0]["message"], "from the server");
+		assert_eq!(items[1]["source"], "js-lsp-proxy");
+		assert_eq!(items[1]["severity"], 4);
+		assert!(
+			items[1]["message"]
+				.as_str()
+				.unwrap()
+				.contains("provisional")
+		);
+		assert!(items[1]["message"].as_str().unwrap().contains("30 of 100"));
+	}
+
+	#[test]
+	fn pushed_diagnostics_get_the_hint_too() {
+		let (mut proxy, repo, control) = paged_with_control("provisional-push");
+		*control.provisional.lock().unwrap() = Some((1, 4));
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&repo.join("js/b.js")), "languageId": "javascript", "version": 1, "text": ""}}}));
+		let mirror = path_to_uri(&proxy.mirror_root);
+		let back = proxy.from_server(json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": format!("{mirror}/p0/js/b.js"), "diagnostics": []}}));
+		assert_eq!(
+			back.to_client[0]["params"]["diagnostics"]
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn nothing_is_provisional_when_the_index_is_ready() {
+		let (mut proxy, repo) = paged("not-provisional");
+		let out = proxy.from_client(pull_request(5, "tpl/b.tpl", &repo));
+		assert!(!out.wait_ready);
+		let back = proxy.from_server(pull_answer(5));
+		assert_eq!(
+			back.to_client[0]["result"]["items"]
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn when_the_index_is_ready_the_page_is_made_again_and_the_client_asks_again() {
+		let (mut proxy, repo, control) = paged_with_control("ready");
+		// provisional: the page of b.php is only what was read so far
+		*control.provisional.lock().unwrap() = Some((10, 100));
+		control.pages.lock().unwrap()[1] = page("b.php", &[], &["tpl/b.tpl"]);
+		proxy.from_client(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&repo.join("tpl/b.tpl")), "languageId": "php", "version": 1, "text": "<a onclick=\"chart()\">x</a>\n"}}}));
+		// the index is ready, and the page has its script
+		*control.provisional.lock().unwrap() = None;
+		control.pages.lock().unwrap()[1] = page("b.php", &["js/b.js"], &["tpl/b.tpl"]);
+		let out = proxy.index_ready();
+		let opened: Vec<&str> = out
+			.to_server
+			.iter()
+			.filter(|m| m["method"] == "textDocument/didOpen")
+			.filter_map(|m| m["params"]["textDocument"]["uri"].as_str())
+			.collect();
+		assert!(
+			opened.iter().any(|u| u.ends_with("/js/b.js")),
+			"the script that was missing is opened: {opened:?}"
+		);
+		let refresh = &out.to_client[0];
+		assert_eq!(refresh["method"], "workspace/diagnostic/refresh");
+		assert!(refresh["id"].as_str().unwrap().starts_with("js-lsp-proxy-"));
+		assert!(!out.wait_ready);
+		// the hint is gone
+		proxy.from_client(pull_request(6, "tpl/b.tpl", &repo));
+		let back = proxy.from_server(pull_answer(6));
+		assert_eq!(
+			back.to_client[0]["result"]["items"]
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+		// and the answer of the client to the refresh is not for the server
+		let swallowed =
+			proxy.from_client(json!({"jsonrpc": "2.0", "id": refresh["id"], "result": null}));
+		assert_eq!(swallowed.to_server, Vec::<Value>::new());
+	}
+
+	#[test]
+	fn an_index_that_is_still_being_built_is_waited_for_again() {
+		let (mut proxy, repo, control) = paged_with_control("ready-twice");
+		*control.provisional.lock().unwrap() = Some((10, 100));
+		proxy.from_client(pull_request(5, "tpl/b.tpl", &repo));
+		// not ready yet when it is asked again: the proxy asks to be told once more
+		let out = proxy.index_ready();
+		assert!(out.wait_ready);
 	}
 }
