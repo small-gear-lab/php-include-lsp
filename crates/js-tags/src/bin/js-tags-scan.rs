@@ -53,7 +53,7 @@ fn main() {
 	if with_reach {
 		index.build();
 	}
-	let mut reach = with_reach.then(|| js_tags::ReachCache::new(&index));
+	let store = js_tags::Store::new(cfg.clone());
 	// all the files first: a call of a helper function is tied to the tags the function writes, which may be in another file
 	let mut scans: Vec<(String, Vec<js_tags::Record>)> = Vec::new();
 	for file in files {
@@ -66,23 +66,27 @@ fn main() {
 		let rel = abs
 			.strip_prefix(&cfg.root)
 			.map_or_else(|_| file.clone(), |p| p.to_string_lossy().into_owned());
-		let records = js_tags::scan_file(&cfg, &rel);
+		let records = store.get(&rel).records.clone();
 		scans.push((rel, records));
 	}
 	let helpers = js_tags::HelperIndex::new(scans.iter().flat_map(|(_, records)| records.iter()));
+	let (annotator_helpers, plain_helpers) = if with_reach {
+		(helpers, js_tags::HelperIndex::default())
+	} else {
+		(js_tags::HelperIndex::default(), helpers)
+	};
+	// with the include index: the pages, the printers of the arrays; without it only the helpers are tied
+	let mut annotator =
+		with_reach.then(|| js_tags::Annotator::new(&store, &index, annotator_helpers));
 	let stdout = std::io::stdout();
 	let mut out = stdout.lock();
 	for (rel, mut records) in scans {
 		let mut last_line = 0;
 		let mut ordinal = 0;
-		helpers.link(&mut records);
-		if let Some(cache) = reach.as_mut()
-			&& !records.is_empty()
-		{
-			let pages = cache.reach(&rel);
-			for record in &mut records {
-				record.reach = Some(pages.clone());
-			}
+		if let Some(annotator) = annotator.as_mut() {
+			annotator.annotate(&rel, &mut records);
+		} else {
+			plain_helpers.link(&mut records);
 		}
 		for record in records {
 			ordinal = if record.line == last_line {

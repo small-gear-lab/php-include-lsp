@@ -27,7 +27,7 @@ running `git log -S'<search key>'` on the output (see "Using it with git").
   "target_status": "exists",
   "attrs": {"type": "text/javascript", "async": false, "defer": false},
   "inline": null,
-  "emitted_by": {"file": "tpl/tpl/header.tpl", "line": 253},
+  "emitted_by": null,
   "reach": {"pages": 312, "fuzzy_pages": 0, "entries": ["mansion/id/index.php"]}
 }
 ```
@@ -64,8 +64,7 @@ The values are meant to be read as they are. The MCP tool description and the JS
 | `dynamic_js_file` | the JS file is itself PHP/tpl (`x.js.php`, `x.js.tpl`) |
 
 New values may be added; consumers must tolerate unknown ones. `route_note` is a short free-text hint for such cases.
-For `php_array_push`, `site` is where the tag is pushed and `emitted_by` is the template line that prints the array.
-For every other route they are the same place.
+For `php_array_push`, `site` is where the tag is pushed; the template that prints the array is `emitted_by` (below).
 
 External URLs are not a route: they are `src.host` plus `class`.
 
@@ -128,6 +127,16 @@ is the set that needs a rule.
 `other` is never left out: a repository with many of them has a reason that is not named yet. Consumers must tolerate codes they do
 not know. A relative URL that is not found is `unresolved`, never `missing`: `missing` is for a URL that is complete and has no file.
 
+### `emitted_by` (the template that prints the array)
+
+For a tag that is pushed onto an array (`push_target`), `emitted_by` lists the templates that print that array: a loop over it
+(`foreach ($_header['js'] as $js)`, found in the files of the repository) in a template that the pages of the tag's file include.
+Different pages can have different printers (a header for each kind of page: PC, mobile, admin), so the list can have several
+`{"file", "line"}` (at most five, in the order of the file names). `null` when the tag is not pushed onto an array, when no template
+prints the array in those pages, or when `jsPushArrays` does not name the array: **the arrays that are looked for are the ones of
+`jsPushArrays`**, the tool knows no name. The pages are those of `reach`; a file that nothing includes is its own page. The files have to
+have been read (the daemon reads them all before it answers `js_tags`).
+
 ### `inline`
 
 `null` for external references. For `inline_script`: `{"bytes": 812, "has_php": true, "php_exprs": ["json_encode($x)"]}`.
@@ -149,7 +158,7 @@ is read backwards from the tag's file up to those entry points (the include inde
 - An include whose pattern matches its own file is not an includer (it would hide the page that holds it).
 - `reach` is `null` with `--no-reach`.
 - It is about the file where the tag is written. For `php_array_push` that is the file that pushes, not the template that prints
-  the array (`emitted_by`, not done yet).
+  the array (see `emitted_by`).
 
 ## Settings (mapping file)
 
@@ -245,7 +254,6 @@ Known gaps found by review (not fixed yet):
 - the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
 
 Not yet:
-- `emitted_by` is always `null` (the template that prints the array a tag is pushed onto is not looked for yet).
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
 - a helper that returns what another helper returns (`fGetJqueryAutocompletePluginScriptTags` takes the output of `fGetJqueryAutocompleteScriptTags`);
   `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.

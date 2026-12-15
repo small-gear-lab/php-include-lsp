@@ -22,7 +22,7 @@ pub use config::{Config, Rule};
 pub use helper::{HelperIndex, HelperTag};
 pub use include_index::Index;
 pub use page::{PageCache, PageSet};
-pub use query::{entries_of, file_tags, page_scripts, who_loads};
+pub use query::{Annotator, entries_of, file_tags, page_scripts, who_loads};
 pub use reach::{Reach, ReachCache};
 pub use resolve::Reason;
 use resolve::{Src, classify, resolve};
@@ -53,6 +53,30 @@ pub(crate) fn normalize_array(expr: &str) -> String {
 	flat.strip_suffix("[]").unwrap_or(&flat).to_owned()
 }
 
+/// A template that prints an array that tags are pushed onto (`foreach ($tags as $tag) { echo $tag; }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Printer {
+	pub file: String,
+	pub line: usize,
+}
+
+/// A loop over one of the arrays of `jsPushArrays`: the file reads the array, to print it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reader {
+	/// the array, written as `normalize_array` writes it
+	pub array: String,
+	pub line: usize,
+}
+
+/// What is read from one file: the tags, and the loops that print the arrays of `jsPushArrays`.
+#[derive(Debug, Default)]
+pub struct Analysis {
+	pub records: Vec<Record>,
+	pub readers: Vec<Reader>,
+	/// whether the file has inline scripts or event attributes
+	pub has_inline: bool,
+}
+
 /// One tag site.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -67,6 +91,8 @@ pub struct Record {
 	pub function: Option<String>,
 	/// the array the tag is pushed onto (`php_array_push`, and the calls of helpers pushed onto a `jsPushArrays`)
 	pub push_target: Option<String>,
+	/// the templates that print the array the tag is pushed onto, in the pages the file belongs to (see `Annotator`)
+	pub emitted_by: Vec<Printer>,
 	/// for `helper_returns_tag`: the tags of the function that is called (see `HelperIndex::link`)
 	pub helper_tags: Vec<HelperTag>,
 	pub kind: &'static str,
@@ -138,7 +164,7 @@ impl Record {
 			"inline": self.inline.as_ref().map(|i| json!({
 				"bytes": i.bytes, "has_php": i.has_php, "php_exprs": i.php_exprs,
 			})),
-			"emitted_by": Value::Null,
+			"emitted_by": (!self.emitted_by.is_empty()).then(|| self.emitted_by.iter().map(|p| json!({"file": p.file, "line": p.line})).collect::<Vec<_>>()),
 			"reach": self.reach.as_ref().map(|r| json!({
 				"pages": r.pages, "fuzzy_pages": r.fuzzy_pages, "entries": r.entries,
 			})),
@@ -238,6 +264,7 @@ fn records_of(
 			function: None,
 			push_target: None,
 			helper_tags: Vec::new(),
+			emitted_by: Vec::new(),
 			kind: "script",
 			src: None,
 			class: "in-house".to_owned(),
@@ -383,6 +410,7 @@ fn embedded_record(ctx: &Ctx, expr: Node, src: &str, target: &str, arg: &str, re
 		function: enclosing_function(expr, src),
 		push_target: Some(target.to_owned()),
 		helper_tags: Vec::new(),
+		emitted_by: Vec::new(),
 		kind: "script",
 		src: Some(Src {
 			raw: arg.to_owned(),
@@ -453,6 +481,30 @@ fn scan_pushed_calls(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 		children.reverse();
 		stack.extend(children);
 	}
+}
+
+/// The loops over the arrays of `jsPushArrays` (`foreach ($_header['js'] as $tag)`): a template that prints what was pushed.
+fn scan_readers(cfg: &Config, src: &str, tree: &Tree) -> Vec<Reader> {
+	let mut readers = Vec::new();
+	let mut stack = vec![tree.root_node()];
+	while let Some(node) = stack.pop() {
+		if node.kind() == "foreach_statement"
+			&& let Some(subject) = node.named_child(0)
+		{
+			let array = normalize_array(&src[subject.byte_range()]);
+			if cfg.push_arrays.contains(&array) {
+				readers.push(Reader {
+					array,
+					line: node.start_position().row + 1,
+				});
+			}
+		}
+		let mut cursor = node.walk();
+		let children: Vec<Node> = node.children(&mut cursor).collect();
+		stack.extend(children);
+	}
+	readers.sort_by_key(|r| r.line);
+	readers
 }
 
 /// The name of the function or method whose body holds the node.
@@ -565,6 +617,7 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str, target: &str) -> Record {
 		function: None,
 		push_target: Some(target.to_owned()),
 		helper_tags: Vec::new(),
+		emitted_by: Vec::new(),
 		kind: "script",
 		src: Some(Src {
 			raw: text,
@@ -613,6 +666,12 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 /// The tags of a file whose text is already read.
 #[must_use]
 pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
+	analyze(cfg, rel, src).records
+}
+
+/// The tags of a file whose text is already read, and the loops of it that print the arrays of `jsPushArrays`.
+#[must_use]
+pub fn analyze(cfg: &Config, rel: &str, src: &str) -> Analysis {
 	let src = src.to_owned();
 	let ctx = Ctx {
 		cfg,
@@ -628,8 +687,9 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 		.push_arrays
 		.iter()
 		.any(|array| src.contains(array.split('[').next().unwrap_or(array)));
-	if !has_tags && !has_pushes {
-		return out;
+	let may_have_inline = may_have_inline_code(&lower);
+	if !has_tags && !has_pushes && !may_have_inline {
+		return Analysis::default();
 	}
 	// parsed once: the HTML of the file and the strings of the PHP code both come from this tree
 	let tree = parse_php(&src);
@@ -644,9 +704,11 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 			&mut out,
 		);
 	}
+	let mut readers = Vec::new();
 	if let Some(tree) = &tree {
 		if has_pushes {
 			scan_pushed_calls(&ctx, &src, tree, &mut out);
+			readers = scan_readers(cfg, &src, tree);
 		}
 		if has_tags {
 			scan_php_strings(&ctx, &src, tree, &mut out);
@@ -663,7 +725,11 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 		record.site_scope = scope;
 	}
 	out.sort_by_key(|r| (r.line, r.col));
-	out
+	Analysis {
+		records: out,
+		readers,
+		has_inline: may_have_inline && !inline_scripts_in(&src, tree.as_ref()).is_empty(),
+	}
 }
 
 /// Where a piece of JavaScript of a template is written.
@@ -691,12 +757,43 @@ pub struct InlineScript {
 /// What is only written by a PHP string (`$_header['js'][] = '<script>...'`) is not found here.
 #[must_use]
 pub fn inline_scripts(src: &str) -> Vec<InlineScript> {
-	let lower = src.to_ascii_lowercase();
-	if !(lower.contains("<script") || lower.contains(" on") || lower.contains("javascript:")) {
+	if !may_have_inline_code(&src.to_ascii_lowercase()) {
 		return Vec::new();
 	}
-	let tree = parse_php(src);
-	let tpl = html_template(src, tree.as_ref());
+	inline_scripts_in(src, parse_php(src).as_ref())
+}
+
+/// Whether a file (its text in lower case) can have inline scripts, event attributes or `javascript:` URLs: worth a parse.
+fn may_have_inline_code(lower: &str) -> bool {
+	lower.contains("<script") || lower.contains("javascript:") || has_event_attribute(lower)
+}
+
+/// ` onclick=`, ` onchange =`: a space, `on`, letters, optional spaces, `=`. Text that only has ` on ` in it does not count.
+fn has_event_attribute(lower: &str) -> bool {
+	let bytes = lower.as_bytes();
+	let mut from = 0;
+	while let Some(at) = lower[from..].find(" on") {
+		let mut i = from + at + 3;
+		let letters = i;
+		while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+			i += 1;
+		}
+		if i > letters {
+			while i < bytes.len() && bytes[i] == b' ' {
+				i += 1;
+			}
+			if bytes.get(i) == Some(&b'=') {
+				return true;
+			}
+		}
+		from += at + 3;
+	}
+	false
+}
+
+/// The inline scripts and event attributes of a file whose syntax tree is already there (see `inline_scripts`).
+fn inline_scripts_in(src: &str, tree: Option<&Tree>) -> Vec<InlineScript> {
+	let tpl = html_template(src, tree);
 	let islands_in = |range: &Range<usize>| -> Vec<Island> {
 		tpl.text[range.clone()]
 			.match_indices(template::OPEN)
@@ -824,6 +921,26 @@ mod tests {
 		assert_eq!(scope("libs/x.tpl"), "vendor");
 		assert_eq!(scope("sample/x.tpl"), "sample");
 		assert_eq!(scope("tpl/x.tpl"), "product");
+	}
+
+	#[test]
+	fn only_text_that_looks_like_an_event_attribute_is_worth_a_parse() {
+		assert!(has_event_attribute("<a onclick=\"x()\">"));
+		assert!(has_event_attribute("<input type=text onchange = 'f()'>"));
+		// ` on ` in a comment or a sentence is not an attribute
+		assert!(!has_event_attribute(
+			"// the check runs on every page, on top of the rest\n$on = 1; $o on"
+		));
+		assert!(!has_event_attribute(" on"));
+	}
+
+	#[test]
+	fn a_file_says_whether_it_has_inline_code() {
+		let cfg = Config::from_json("/nonexistent", &serde_json::json!({}));
+		assert!(analyze(&cfg, "a.tpl", "<a onclick=\"go()\">x</a>").has_inline);
+		assert!(analyze(&cfg, "b.tpl", "<script>var a;</script>").has_inline);
+		assert!(!analyze(&cfg, "c.tpl", "<script src=\"/a.js\"></script>").has_inline);
+		assert!(!analyze(&cfg, "d.php", "<?php // it runs on every page\n$x = 1;\n").has_inline);
 	}
 
 	#[test]

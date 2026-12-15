@@ -25,6 +25,8 @@ pub struct PageSet {
 	pub templates: Vec<String>,
 	/// how many files the page has
 	pub files: usize,
+	/// the files of the page (the entry point and everything it includes)
+	pub members: Vec<String>,
 	/// the includes with a variable that were not followed
 	pub fuzzy_skipped: usize,
 }
@@ -91,6 +93,7 @@ impl<'a> PageCache<'a> {
 				page.templates.push(rel.clone());
 			}
 			page.files += 1;
+			page.members.push(rel.clone());
 			if page.files >= MAX_FILES {
 				break;
 			}

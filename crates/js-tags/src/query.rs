@@ -1,39 +1,123 @@
 //! The questions a daemon answers about the tags of a repository, as JSON: the tags of a file, who loads a script, the scripts of
 //! a page. They read the files through a `Store` and the include graph through an `Index`.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+	collections::{BTreeSet, HashMap},
+	path::Path,
+};
 
 use include_index::Index;
 use serde_json::{Value, json};
 
-use crate::{HelperIndex, PageCache, ReachCache, Store};
+use crate::{HelperIndex, PageCache, Printer, ReachCache, Record, Store};
 
 /// How many entry points are listed for a script.
 const MAX_PAGES: usize = 30;
+
+/// Fills in what a record knows only through the other files.
+///
+/// The pages its file belongs to (`reach`), the tags of the helpers it calls, and the templates that print the array it is
+/// pushed onto (`emitted_by`).
+///
+/// A template prints an array in the pages that include it: the printers of a record are the loops over its array in the templates
+/// that the pages its file belongs to include. Different pages may have different printers (a header for each kind of page).
+pub struct Annotator<'a> {
+	store: &'a Store,
+	helpers: HelperIndex,
+	reach: ReachCache<'a>,
+	/// for an array: the templates that print it, each with the pages that include it (computed once, upwards from the template)
+	printers: HashMap<String, Vec<(Printer, BTreeSet<String>)>>,
+}
+
+/// How many printers a record lists.
+const MAX_PRINTERS: usize = 5;
+
+impl<'a> Annotator<'a> {
+	#[must_use]
+	pub fn new(store: &'a Store, index: &'a Index, helpers: HelperIndex) -> Self {
+		Self {
+			store,
+			helpers,
+			reach: ReachCache::new(index),
+			printers: HashMap::new(),
+		}
+	}
+
+	/// The templates that print an array and the pages each of them is in. The files have to have been read (a daemon reads them all).
+	fn printers_of(&mut self, array: &str) -> &[(Printer, BTreeSet<String>)] {
+		if !self.printers.contains_key(array) {
+			let mut found: Vec<(Printer, BTreeSet<String>)> = Vec::new();
+			for (file, scan) in self.store.snapshot() {
+				for reader in scan.readers.iter().filter(|r| r.array == array) {
+					let pages = self.reach.entries(&file);
+					found.push((
+						Printer {
+							file: file.clone(),
+							line: reader.line,
+						},
+						pages,
+					));
+				}
+			}
+			found.sort_by(|a, b| (&a.0.file, a.0.line).cmp(&(&b.0.file, b.0.line)));
+			self.printers.insert(array.to_owned(), found);
+		}
+		&self.printers[array]
+	}
+
+	/// The records of one file (`rel`): tie in the pages, the helpers and the printers.
+	pub fn annotate(&mut self, rel: &str, records: &mut [Record]) {
+		if records.is_empty() {
+			return;
+		}
+		let reach = self.reach.reach(rel);
+		// nothing is known to include the file: it is its own page
+		let entries: BTreeSet<String> = if reach.pages == 0 {
+			BTreeSet::from([rel.to_owned()])
+		} else {
+			self.reach.entries(rel)
+		};
+		self.helpers.link(records);
+		for record in records {
+			record.reach = Some(reach.clone());
+			let Some(array) = record.push_target.clone() else {
+				continue;
+			};
+			record.emitted_by = self
+				.printers_of(&array)
+				.iter()
+				.filter(|(_, pages)| pages.intersection(&entries).next().is_some())
+				.map(|(printer, _)| printer.clone())
+				.take(MAX_PRINTERS)
+				.collect();
+		}
+	}
+}
 
 /// The tags of one repository-relative file, as the records of docs/js-tags.md, each with the pages the file belongs to.
 #[must_use]
 pub fn file_tags(store: &Store, index: &Index, rel: &str) -> Value {
 	let scan = store.get(rel);
-	let reach = (!scan.records.is_empty()).then(|| ReachCache::new(index).reach(rel));
 	let mut records = scan.records.clone();
-	if records.iter().any(|r| HelperIndex::called(r).is_some()) {
+	let helpers = if records.iter().any(|r| HelperIndex::called(r).is_some()) {
 		// a call of a helper function is tied to the tags the function writes, which may be in any file
 		let snapshot = store.snapshot();
-		HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter())).link(&mut records);
-	}
+		HelperIndex::new(snapshot.iter().flat_map(|(_, scan)| scan.records.iter()))
+	} else {
+		HelperIndex::default()
+	};
+	Annotator::new(store, index, helpers).annotate(rel, &mut records);
 	let mut last_line = 0;
 	let mut ordinal = 0;
 	let tags: Vec<Value> = records
 		.into_iter()
-		.map(|mut record| {
+		.map(|record| {
 			ordinal = if record.line == last_line {
 				ordinal + 1
 			} else {
 				0
 			};
 			last_line = record.line;
-			record.reach.clone_from(&reach);
 			record.to_json(ordinal)
 		})
 		.collect();
@@ -353,6 +437,61 @@ mod tests {
 		assert_eq!(
 			page_scripts(&store, &index, "index.php")["scripts"],
 			json!(["js/loader.js", "js/more.js"])
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn the_templates_that_print_an_array_are_found_in_the_pages_of_the_file() {
+		let printer = "<?php foreach ($_header['js'] as $js) { echo $js; } ?>\n";
+		let (dir, store, index) = repo(
+			"query-printers",
+			&[
+				(
+					"page.tpl",
+					"<?php\n$_header['js'][] = '<script src=\"/js/a.js\"></script>';\n",
+				),
+				(
+					"index.php",
+					"<?php include __DIR__ . '/page.tpl'; include __DIR__ . '/header.tpl';\n",
+				),
+				(
+					"mobile.php",
+					"<?php include __DIR__ . '/page.tpl'; include __DIR__ . '/header_m.tpl';\n",
+				),
+				("bare.php", "<?php include __DIR__ . '/page.tpl';\n"),
+				("header.tpl", printer),
+				("header_m.tpl", printer),
+				("js/a.js", "function a() {}\n"),
+			],
+		);
+		for file in ["header.tpl", "header_m.tpl", "bare.php"] {
+			store.get(file); // the process has read the files (the daemon does)
+		}
+		// the printers are those of the pages the file belongs to: a header for each kind of page
+		let tags = file_tags(&store, &index, "page.tpl");
+		assert_eq!(
+			tags["tags"][0]["emitted_by"],
+			json!([{"file": "header.tpl", "line": 1}, {"file": "header_m.tpl", "line": 1}]),
+			"{tags}"
+		);
+		assert_eq!(tags["tags"][0]["push_target"], "$_header['js']");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_tag_that_is_not_pushed_has_no_printer() {
+		let (dir, store, index) = repo(
+			"query-no-printer",
+			&[
+				("page.tpl", "<script src=\"/js/a.js\"></script>\n"),
+				("index.php", "<?php include __DIR__ . '/page.tpl';\n"),
+				("js/a.js", "function a() {}\n"),
+			],
+		);
+		assert_eq!(
+			file_tags(&store, &index, "page.tpl")["tags"][0]["emitted_by"],
+			Value::Null
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}

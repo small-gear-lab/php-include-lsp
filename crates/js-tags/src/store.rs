@@ -8,7 +8,7 @@ use std::{
 	time::UNIX_EPOCH,
 };
 
-use crate::{Config, Record, inline_scripts, scan_source};
+use crate::{Config, Reader, Record, analyze};
 
 /// What is known about one file.
 #[derive(Debug, Clone, Default)]
@@ -17,6 +17,8 @@ pub struct FileScan {
 	pub records: Vec<Record>,
 	/// whether the file has inline scripts or event attributes
 	pub has_inline: bool,
+	/// the loops that print the arrays of `jsPushArrays`
+	pub readers: Vec<Reader>,
 }
 
 type Stamp = Option<(u128, u64)>;
@@ -66,9 +68,11 @@ impl Store {
 			|_| FileScan::default(),
 			|bytes| {
 				let text = String::from_utf8_lossy(&bytes);
+				let analysis = analyze(&self.cfg, rel, &text);
 				FileScan {
-					records: scan_source(&self.cfg, rel, &text),
-					has_inline: !inline_scripts(&text).is_empty(),
+					records: analysis.records,
+					has_inline: analysis.has_inline,
+					readers: analysis.readers,
 				}
 			},
 		));
