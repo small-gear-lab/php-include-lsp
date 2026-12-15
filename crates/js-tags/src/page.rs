@@ -2,7 +2,7 @@
 //!
 //! The files of a page are the entry point and everything it includes, directly or through other files (exact and candidate
 //! edges; an include with a variable is left out and counted). Every file of the page tells which scripts it loads (the
-//! `<script src>` of its tags, also those pushed onto `$_header['js']`) and whether it has inline scripts or event attributes.
+//! `<script src>` of its tags, also those PHP pushes onto an array) and whether it has inline scripts or event attributes.
 //! The order is not kept: the globals of a page are one scope, whatever the order of the scripts.
 
 use std::collections::HashSet;
@@ -66,6 +66,14 @@ impl<'a> PageCache<'a> {
 				}
 				if record.function.is_some() {
 					continue; // written inside a function: a call of it puts the tag into the page (below)
+				}
+				// a file that PHP reads into the page (`file_get_contents`): if it is a template it has tags and code of its own
+				if record.route == "php_file_contents"
+					&& let Some(file) = record.src.as_ref().and_then(|s| s.local_path.as_ref())
+					&& !is_javascript(file)
+					&& seen.insert(file.clone())
+				{
+					queue.push(file.clone());
 				}
 				let local = record
 					.src

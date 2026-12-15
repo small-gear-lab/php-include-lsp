@@ -42,6 +42,17 @@ pub(crate) fn canon(expr: &str) -> String {
 	flat.replace('[', "['").replace(']', "']")
 }
 
+/// The text of an array that tags are pushed onto, written the same way whatever the spaces and the quotes:
+/// `$_header [ "js" ][]` is `$_header['js']`. The `[]` of a push is left out.
+pub(crate) fn normalize_array(expr: &str) -> String {
+	let flat: String = expr
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.collect::<String>()
+		.replace('"', "'");
+	flat.strip_suffix("[]").unwrap_or(&flat).to_owned()
+}
+
 /// One tag site.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -54,6 +65,8 @@ pub struct Record {
 	pub route_note: Option<String>,
 	/// the function or method whose body writes the tag (`php_string_tag`)
 	pub function: Option<String>,
+	/// the array the tag is pushed onto (`php_array_push`, and the calls of helpers pushed onto a `jsPushArrays`)
+	pub push_target: Option<String>,
 	/// for `helper_returns_tag`: the tags of the function that is called (see `HelperIndex::link`)
 	pub helper_tags: Vec<HelperTag>,
 	pub kind: &'static str,
@@ -113,6 +126,7 @@ impl Record {
 			"route": self.route,
 			"route_note": self.route_note,
 			"function": self.function,
+			"push_target": self.push_target,
 			"helper_tags": (self.route == "helper_returns_tag").then(|| self.helper_tags.iter().map(HelperTag::to_json).collect::<Vec<_>>()),
 			"kind": self.kind,
 			"src": src,
@@ -222,6 +236,7 @@ fn records_of(
 			site_scope: "product",
 			route_note: None,
 			function: None,
+			push_target: None,
 			helper_tags: Vec::new(),
 			kind: "script",
 			src: None,
@@ -294,36 +309,28 @@ fn element_expr(element: Node<'_>) -> Option<Node<'_>> {
 	element.named_child(last)
 }
 
-/// `$_header['js'][] = ...` and `$_header['js'] = array(...)`: the expressions that are pushed.
-fn pushed_exprs<'t>(assign: Node<'t>, src: &str) -> Vec<Node<'t>> {
-	let Some(left) = assign.child_by_field_name("left") else {
-		return Vec::new();
-	};
-	let left_text: String = src[left.byte_range()]
-		.chars()
-		.filter(|c| !c.is_whitespace())
-		.collect();
-	// only the header array: `$response['js'] = ...` is not a tag
-	let left_text = left_text.replace('"', "'");
-	let push = left_text == "$_header['js'][]";
-	let whole = left_text == "$_header['js']";
-	let Some(right) = assign.child_by_field_name("right") else {
-		return Vec::new();
-	};
-	if push {
-		vec![right]
-	} else if whole && right.kind() == "array_creation_expression" {
+/// What an assignment pushes onto an array: the array (`$x['k'][] = ...` and `$x['k'] = ...` are both `$x['k']`) and, for a
+/// push, the value; for `= array(...)` each element.
+fn assigned_array<'t>(assign: Node<'t>, src: &str) -> Option<(String, Vec<Node<'t>>)> {
+	let left = assign.child_by_field_name("left")?;
+	if left.kind() != "subscript_expression" {
+		return None;
+	}
+	let left_text = &src[left.byte_range()];
+	let target = normalize_array(left_text);
+	let right = assign.child_by_field_name("right")?;
+	let push = left_text.trim_end().ends_with("[]");
+	let values = if !push && right.kind() == "array_creation_expression" {
 		let mut cursor = right.walk();
 		right
 			.named_children(&mut cursor)
 			.filter(|c| c.kind() == "array_element_initializer")
 			.filter_map(element_expr)
 			.collect()
-	} else if whole {
-		vec![right]
 	} else {
-		Vec::new()
-	}
+		vec![right]
+	};
+	Some((target, values))
 }
 
 fn call_name<'a>(node: Node, src: &'a str) -> &'a str {
@@ -340,36 +347,105 @@ fn parse_php(src: &str) -> Option<Tree> {
 	parser.parse(src, None)
 }
 
-/// Reads the pushes onto `$_header['js']`; returns the ranges of the expressions that were read.
-fn scan_header_pushes(
-	ctx: &Ctx,
-	src: &str,
-	tree: &Tree,
-	out: &mut Vec<Record>,
-) -> Vec<Range<usize>> {
-	let mut handled = Vec::new();
+/// The arguments of the calls of `file_get_contents(...)` in an expression: the file is read and put into the page.
+fn file_get_contents_args(expr: Node, src: &str) -> Vec<String> {
+	let mut found = Vec::new();
+	let mut stack = vec![expr];
+	while let Some(node) = stack.pop() {
+		if node.kind() == "function_call_expression"
+			&& node
+				.child_by_field_name("function")
+				.is_some_and(|f| src[f.byte_range()].eq_ignore_ascii_case("file_get_contents"))
+			&& let Some(arguments) = node.child_by_field_name("arguments")
+			&& let Some(first) = arguments.named_child(0)
+		{
+			found.push(src[first.byte_range()].trim().to_owned());
+		}
+		let mut cursor = node.walk();
+		let children: Vec<Node> = node.children(&mut cursor).collect();
+		stack.extend(children);
+	}
+	found.reverse();
+	found
+}
+
+/// A file that PHP reads and puts into the page (`file_get_contents(G_TPL_PATH . 'x.js')` inside a script tag or a push): the file is
+/// part of the page, as when it is included.
+fn embedded_record(ctx: &Ctx, expr: Node, src: &str, target: &str, arg: &str, rel: &str) -> Record {
+	let pos = expr.start_position();
+	Record {
+		file: ctx.file.to_owned(),
+		line: pos.row + 1,
+		col: pos.column + 1,
+		route: "php_file_contents",
+		site_scope: "product",
+		route_note: Some(format!("{arg} is read into the page")),
+		function: enclosing_function(expr, src),
+		push_target: Some(target.to_owned()),
+		helper_tags: Vec::new(),
+		kind: "script",
+		src: Some(Src {
+			raw: arg.to_owned(),
+			resolved: Some(rel.to_owned()),
+			local_path: Some(rel.to_owned()),
+			search_keys: rel
+				.rsplit('/')
+				.next()
+				.map(str::to_owned)
+				.into_iter()
+				.collect(),
+			confidence: "exact",
+			target: "exists",
+			own: true,
+			..Src::default()
+		}),
+		class: "in-house".to_owned(),
+		class_reason: "embedded_file".to_owned(),
+		target_status: "exists",
+		target_reason: None,
+		rel: None,
+		script_type: None,
+		is_async: false,
+		defer: false,
+		inline: None,
+		reach: None,
+	}
+}
+
+/// Reads what is pushed onto the arrays the settings name (`jsPushArrays`) when it is not a tag but a call or an expression that cannot
+/// be read: a helper that returns the tags (`$tags[] = $widget->getJavaScriptTag()`), or a file that is read into the page
+/// (`file_get_contents(...)`). The tags that are written as strings are read by `scan_php_strings`, wherever they are pushed.
+fn scan_pushed_calls(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 	let mut stack = vec![tree.root_node()];
 	while let Some(node) = stack.pop() {
-		if node.kind() == "assignment_expression" {
-			for expr in pushed_exprs(node, src) {
+		if node.kind() == "assignment_expression"
+			&& let Some((target, values)) = assigned_array(node, src)
+			&& ctx.cfg.push_arrays.contains(&target)
+		{
+			for expr in values {
 				let mut tpl = Template::default();
 				eval_expr(expr, src, &mut tpl);
 				if tpl.text.trim().is_empty() {
-					continue; // `$_header['js'][] = '';`
+					continue; // nothing is pushed
 				}
-				handled.push(expr.byte_range());
-				let pos = expr.start_position();
-				let before = out.len();
-				records_of(
-					ctx,
-					&tpl,
-					&Place::Expr(pos.row + 1, pos.column + 1),
-					"header_js_array",
-					out,
-				);
-				if out.len() == before {
-					out.push(unresolved(ctx, expr, src));
+				let mut explained = false;
+				for arg in file_get_contents_args(expr, src) {
+					for rel in ctx.cfg.paths_of(ctx.file, &arg) {
+						out.push(embedded_record(ctx, expr, src, &target, &arg, &rel));
+						explained = true;
+					}
 				}
+				// a string with a tag in the expression (`sprintf('<script>%s</script>', ...)`) is read as a string, and a block of
+				// CSS (`<style>`) is neither a script nor a link
+				let text = src[expr.byte_range()].to_ascii_lowercase();
+				if explained
+					|| ["<script", "<link", "<style"]
+						.iter()
+						.any(|tag| text.contains(tag))
+				{
+					continue;
+				}
+				out.push(unresolved(ctx, expr, src, &target));
 			}
 		}
 		let mut cursor = node.walk();
@@ -377,7 +453,6 @@ fn scan_header_pushes(
 		children.reverse();
 		stack.extend(children);
 	}
-	handled
 }
 
 /// The name of the function or method whose body holds the node.
@@ -394,41 +469,23 @@ fn enclosing_function(node: Node, src: &str) -> Option<String> {
 	None
 }
 
-/// Whether the node is (a part of) what is pushed onto `$_header['style']`.
-fn pushed_to_styles(node: Node, src: &str) -> bool {
+/// The array the node is pushed onto, if the node is (a part of) the value of such an assignment (`$x[] = ...`, `$x['k'] = array(...)`).
+fn pushed_onto(node: Node, src: &str) -> Option<String> {
 	let mut current = node.parent();
 	while let Some(parent) = current {
-		if parent.kind() == "assignment_expression" {
-			let left: String = parent
-				.child_by_field_name("left")
-				.map_or(String::new(), |l| src[l.byte_range()].to_owned())
-				.chars()
-				.filter(|c| !c.is_whitespace() && *c != '"')
-				.collect();
-			let left = left.replace('"', "'");
-			return left == "$_header['style'][]" || left == "$_header['style']";
+		match parent.kind() {
+			"assignment_expression" => return assigned_array(parent, src).map(|(target, _)| target),
+			"expression_statement" | "function_definition" | "method_declaration" => return None,
+			_ => current = parent.parent(),
 		}
-		if matches!(
-			parent.kind(),
-			"expression_statement" | "function_definition" | "method_declaration"
-		) {
-			return false;
-		}
-		current = parent.parent();
 	}
-	false
+	None
 }
 
-/// Tags that PHP code writes as strings (`$tags[] = '<script src="' . $base . 'x.js"></script>'`, `echo "<script ...>"`), except
-/// the pushes onto `$_header['js']` that `handled` covers. A concatenation is read as one text; a tag in a function body is
-/// noted with the name of the function, so that a call of it can be tied to the tags it writes.
-fn scan_php_strings(
-	ctx: &Ctx,
-	src: &str,
-	tree: &Tree,
-	handled: &[Range<usize>],
-	out: &mut Vec<Record>,
-) {
+/// Tags that PHP code writes as strings (`$tags[] = '<script src="' . $base . 'x.js"></script>'`, `echo "<script ...>"`),
+/// wherever they are pushed. A concatenation is read as one text; a tag in a function body is noted with the name of the
+/// function, so that a call of it can be tied to the tags it writes; a tag pushed onto an array has that array as `push_target`.
+fn scan_php_strings(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 	let mut stack = vec![tree.root_node()];
 	while let Some(node) = stack.pop() {
 		let concatenation = node.kind() == "binary_expression"
@@ -440,17 +497,15 @@ fn scan_php_strings(
 			"string" | "encapsed_string" | "heredoc" | "nowdoc"
 		) || concatenation
 		{
-			let covered = handled
-				.iter()
-				.any(|r| r.start <= node.start_byte() && node.end_byte() <= r.end);
 			let text = src[node.byte_range()].to_ascii_lowercase();
-			if !covered && (text.contains("<script") || text.contains("<link")) {
+			if text.contains("<script") || text.contains("<link") {
 				let mut tpl = Template::default();
 				eval_expr(node, src, &mut tpl);
 				let pos = node.start_position();
 				let before = out.len();
-				let route = if pushed_to_styles(node, src) {
-					"header_style_array"
+				let target = pushed_onto(node, src);
+				let route = if target.is_some() {
+					"php_array_push"
 				} else {
 					"php_string_tag"
 				};
@@ -464,6 +519,7 @@ fn scan_php_strings(
 				let function = enclosing_function(node, src);
 				for record in &mut out[before..] {
 					record.function.clone_from(&function);
+					record.push_target.clone_from(&target);
 					if record.route_note.is_none() {
 						record.route_note = function
 							.as_ref()
@@ -481,7 +537,7 @@ fn scan_php_strings(
 }
 
 /// A push that has no tag in its text: a helper that returns the tag, or an expression that cannot be read.
-fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
+fn unresolved(ctx: &Ctx, expr: Node, src: &str, target: &str) -> Record {
 	let pos = expr.start_position();
 	let text = src[expr.byte_range()].to_owned();
 	let (route, note, keys) = if is_call(expr.kind()) {
@@ -493,7 +549,7 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 		)
 	} else {
 		(
-			"header_js_array",
+			"php_array_push",
 			Some("no script tag in the pushed expression".to_owned()),
 			Vec::new(),
 		)
@@ -507,6 +563,7 @@ fn unresolved(ctx: &Ctx, expr: Node, src: &str) -> Record {
 		site_scope: "product",
 		route_note: note,
 		function: None,
+		push_target: Some(target.to_owned()),
 		helper_tags: Vec::new(),
 		kind: "script",
 		src: Some(Src {
@@ -565,11 +622,16 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 	let mut out = Vec::new();
 	let lower = src.to_ascii_lowercase();
 	let has_tags = lower.contains("<script") || lower.contains("<link");
-	let has_pushes = src.contains("'js'") || src.contains("\"js\"");
+	// the arrays the settings name: the variable (`$_header` of `$_header['js']`) tells whether the file may push onto one
+	let has_pushes = ctx
+		.cfg
+		.push_arrays
+		.iter()
+		.any(|array| src.contains(array.split('[').next().unwrap_or(array)));
 	if !has_tags && !has_pushes {
 		return out;
 	}
-	// parsed once: the HTML of the file and the strings pushed onto `$_header['js']` both come from this tree
+	// parsed once: the HTML of the file and the strings of the PHP code both come from this tree
 	let tree = parse_php(&src);
 	if has_tags {
 		let starts = line_starts(&src);
@@ -583,13 +645,11 @@ pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
 		);
 	}
 	if let Some(tree) = &tree {
-		let handled = if has_pushes {
-			scan_header_pushes(&ctx, &src, tree, &mut out)
-		} else {
-			Vec::new()
-		};
+		if has_pushes {
+			scan_pushed_calls(&ctx, &src, tree, &mut out);
+		}
 		if has_tags {
-			scan_php_strings(&ctx, &src, tree, &handled, &mut out);
+			scan_php_strings(&ctx, &src, tree, &mut out);
 		}
 	}
 	let scope = if cfg.is_sample(rel) {
@@ -694,31 +754,63 @@ mod tests {
 			 $_header['style'][] = '<link rel=\"stylesheet\" href=\"/css/a.css\">';\n\
 			 $_header['js'][] = '<script src=\"/js/pushed.js\"></script>';\n",
 		);
-		let found: Vec<(&str, Option<&str>, String)> = records
+		let found: Vec<(&str, Option<&str>, String, Option<&str>)> = records
 			.iter()
 			.map(|r| {
 				(
 					r.route,
 					r.function.as_deref(),
 					r.src.as_ref().map_or_else(String::new, |s| s.raw.clone()),
+					r.push_target.as_deref(),
 				)
 			})
 			.collect();
 		assert_eq!(
 			found,
 			[
-				("php_string_tag", Some("tags"), "/js/a.js".to_owned()),
+				("php_string_tag", Some("tags"), "/js/a.js".to_owned(), None),
 				(
 					"php_string_tag",
 					Some("tags"),
-					"/js/<?= $v ?>.js".to_owned()
+					"/js/<?= $v ?>.js".to_owned(),
+					None
 				),
-				("php_string_tag", None, "/js/top.js".to_owned()),
-				("header_style_array", None, "/css/a.css".to_owned()),
-				// a push onto `$_header['js']` is read as such, once
-				("header_js_array", None, "/js/pushed.js".to_owned()),
+				("php_string_tag", None, "/js/top.js".to_owned(), None),
+				// whatever the array is called: the array is data, not something the tool knows
+				(
+					"php_array_push",
+					None,
+					"/css/a.css".to_owned(),
+					Some("$_header['style']")
+				),
+				(
+					"php_array_push",
+					None,
+					"/js/pushed.js".to_owned(),
+					Some("$_header['js']")
+				),
 			]
 		);
+	}
+
+	#[test]
+	fn a_call_pushed_onto_an_array_is_only_a_helper_call_when_the_settings_name_the_array() {
+		let src =
+			"<?php\n$_header['js'][] = $w->getJavaScriptTag();\n$other[] = $w->getJavaScriptTag();\n";
+		let with = |arrays: serde_json::Value| {
+			let cfg = Config::from_json("/nonexistent", &serde_json::json!({"jsPushArrays": arrays}));
+			scan_source(&cfg, "page.php", src)
+		};
+		assert_eq!(
+			with(serde_json::json!([])).len(),
+			0,
+			"nothing is known about the arrays"
+		);
+		let named = with(serde_json::json!(["$_header[\"js\"] [] "]));
+		assert_eq!(named.len(), 1);
+		assert_eq!(named[0].route, "helper_returns_tag");
+		assert_eq!(named[0].push_target.as_deref(), Some("$_header['js']"));
+		assert_eq!(named[0].line, 2);
 	}
 
 	#[test]

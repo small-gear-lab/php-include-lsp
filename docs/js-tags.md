@@ -52,11 +52,11 @@ The values are meant to be read as they are. The MCP tool description and the JS
 
 | value | meaning |
 |---|---|
-| `header_js_array` | pushed onto `$_header['js'][]` (or `= array(...)`), printed by a shared header template's `foreach` |
+| `php_array_push` | PHP code writes the tag as a string and pushes it onto an array (`$tags[] = '<script ...>'`, `$x['k'] = array('<link ...>')`); `push_target` is the array (`$_header['js']`). Templates usually print such an array in a loop (that template is `emitted_by`, not done yet) |
 | `tpl_script_tag` | written directly in a `.tpl` / `.php` as `<script src=...>` |
 | `helper_returns_tag` | a function or method returns the tag string (`getJavaScriptTag()`, `fGetHighchartsScriptTags()`); the record is the call, and `helper_tags` lists the tags that the function writes (see below) |
 | `php_string_tag` | PHP code writes the tag as a string (`$tags[] = '<script src="' . $base . '"></script>'`, `echo "<script ..."`); `function` names the function or method whose body writes it |
-| `header_style_array` | a `<link>` pushed onto `$_header['style']`, printed by a shared header template |
+| `php_file_contents` | PHP reads a file into the page (`file_get_contents(G_TPL_PATH . 'x.js')`, also inside `sprintf('<script>%s</script>', ...)`): the file is part of the page, as when it is included. `src.local_path` is the file |
 | `document_write` | `document.write('<script src=...>')` inside JavaScript |
 | `dom_create_element` | `document.createElement('script')` |
 | `inline_script` | `<script>` without `src` |
@@ -64,7 +64,7 @@ The values are meant to be read as they are. The MCP tool description and the JS
 | `dynamic_js_file` | the JS file is itself PHP/tpl (`x.js.php`, `x.js.tpl`) |
 
 New values may be added; consumers must tolerate unknown ones. `route_note` is a short free-text hint for such cases.
-For `header_js_array`, `site` is where the tag is pushed and `emitted_by` is the template line that prints the array.
+For `php_array_push`, `site` is where the tag is pushed and `emitted_by` is the template line that prints the array.
 For every other route they are the same place.
 
 External URLs are not a route: they are `src.host` plus `class`.
@@ -121,7 +121,7 @@ is the set that needs a rule.
 | `ambiguous_relative` | a relative URL names several files | the files |
 | `some_candidates_missing` | (`partial`) some of the candidates exist and some do not | the candidates that do not exist |
 | `helper_call` | a helper function returns the tag | the function |
-| `no_tag_in_expression` | the expression pushed onto `$_header['js']` holds no tag | |
+| `no_tag_in_expression` | the expression pushed onto an array of `jsPushArrays` holds no tag (a variable that cannot be read) | |
 | `empty` | the URL is empty | |
 | `other` | none of the above fits | the state of the URL |
 
@@ -148,7 +148,7 @@ is read backwards from the tag's file up to those entry points (the include inde
 - `pages: 0` and `fuzzy_pages: 0` means no page was found at all (an include cycle, or a file nothing reaches).
 - An include whose pattern matches its own file is not an includer (it would hide the page that holds it).
 - `reach` is `null` with `--no-reach`.
-- It is about the file where the tag is written. For `header_js_array` that is the file that pushes, not the template that prints
+- It is about the file where the tag is written. For `php_array_push` that is the file that pushes, not the template that prints
   the array (`emitted_by`, not done yet).
 
 ## Settings (mapping file)
@@ -185,6 +185,10 @@ Added to the existing `.intelephense-inject.json`:
   (a file that exists is still `exists`). The settings of the web server are not read: the prefixes are told here.
 - `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
   `site_scope: "sample"`.
+- `jsPushArrays`: the arrays that PHP code collects tags in and a template prints (`["$_header['js']", "$_header['style']"]` in a repository
+  that does so; the names are only what the repository calls them, the tool knows none). Tags written as strings are found wherever they are
+  pushed, with the array as `push_target`; the list is for what is pushed onto them that is **not** a tag string: a call of a helper
+  (`helper_returns_tag`), or a file that is read in (`php_file_contents`). A call that is pushed onto an array that is not named is not a record.
 - `jsVendorPaths`: directories (prefixes) of third-party code that is part of the repository; every tag below them gets `site_scope: "vendor"`
   (they are used, but they are not the product's own scripts: a `<script>` in the mail library is not a script of a page).
 - `jsClasses`: rules with `name`, `class`, and `host` and/or `path`. The first rule whose fields all match decides.
@@ -217,7 +221,7 @@ so a variable there does not matter.
 
 ## Status of the first version
 
-Done: `header_js_array`, `header_style_array`, `php_string_tag`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
+Done: `php_array_push`, `php_string_tag`, `php_file_contents`, `tpl_script_tag` (also for `<link>` of stylesheet / preload / modulepreload / prefetch), `inline_script`,
 `document_write`, `helper_returns_tag` (name of the called function in `search_keys`), classification, the settings above, `reach`.
 
 Notes:
@@ -230,7 +234,7 @@ Notes:
 ### Helper functions
 
 A function that returns script tags writes them as strings in its body. Those tags are records of their own (`php_string_tag`, with
-`function`). A call of the function (`$_header['js'][] = $w->getJavaScriptTag()`) is a `helper_returns_tag` record whose `helper_tags`
+`function`). A call of the function pushed onto an array of `jsPushArrays` (`$tags[] = $w->getJavaScriptTag()`) is a `helper_returns_tag` record whose `helper_tags`
 are the tags written by the functions of that name anywhere in the repository (a method that several classes define is tied to the
 tags of all of them). A tag that a function writes belongs to the pages that call the function, not to every page that includes the file
 that defines it: `PageCache` leaves it out of a page unless the page calls the function. Resolving a call needs every file to have been
@@ -241,7 +245,7 @@ Known gaps found by review (not fixed yet):
 - the line of a tag in concatenated strings is taken from the first literal, and `src.raw` shows `<?= ... ?>` instead of the original PHP.
 
 Not yet:
-- `emitted_by` is always `null` (the template that prints `$_header['js']` is not looked for yet).
+- `emitted_by` is always `null` (the template that prints the array a tag is pushed onto is not looked for yet).
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
 - a helper that returns what another helper returns (`fGetJqueryAutocompletePluginScriptTags` takes the output of `fGetJqueryAutocompleteScriptTags`);
   `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.

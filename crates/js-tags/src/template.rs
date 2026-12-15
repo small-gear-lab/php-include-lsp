@@ -1,5 +1,5 @@
 //! Text with placeholders. Both sides of a legacy page are brought to this form before the tags are read:
-//! the HTML of a `.tpl` (a `<?php echo $x ?>` becomes a placeholder) and the string a PHP file pushes onto `$_header['js']`
+//! the HTML of a `.tpl` (a `<?php echo $x ?>` becomes a placeholder) and the string a PHP file pushes onto an array
 //! (`'<script src="' . $_root['pru'] . 'js/a.js">'`, where the variable becomes a placeholder).
 
 use tree_sitter::{Node, Tree};

@@ -20,6 +20,8 @@ pub struct Rule {
 pub struct Config {
 	/// absolute path of the repository root
 	pub root: String,
+	/// the mapping file as it was read (`constants`, `scopes`, `wrappers` resolve the paths of `file_get_contents(...)`)
+	pub raw: Value,
 	/// repository-relative directory the URL `/` maps to (with a trailing slash, or empty)
 	pub web_root: String,
 	pub own_hosts: Vec<String>,
@@ -36,6 +38,9 @@ pub struct Config {
 	pub rewrites: Rewrites,
 	/// URL prefixes (no leading slash) that another system serves, e.g. through a proxy of the web server (`jsProxyPrefixes`)
 	pub proxy_prefixes: Vec<String>,
+	/// the arrays that PHP code collects tags in and a template prints (`jsPushArrays`, e.g. `$_header['js']`): what is pushed onto them
+	/// that is not a tag but a call of a helper is recorded as a call (`helper_returns_tag`)
+	pub push_arrays: Vec<String>,
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -114,7 +119,12 @@ impl Config {
 		};
 		Self {
 			root: root.to_owned(),
+			raw: cfg.clone(),
 			rewrites: Rewrites::load(root, &htaccess),
+			push_arrays: strings(cfg.get("jsPushArrays"))
+				.iter()
+				.map(|a| crate::normalize_array(a))
+				.collect(),
 			proxy_prefixes: strings(cfg.get("jsProxyPrefixes"))
 				.iter()
 				.map(|p| p.trim_start_matches('/').to_owned())
@@ -133,6 +143,31 @@ impl Config {
 				.map(|p| with_slash(p))
 				.collect(),
 		}
+	}
+
+	/// The files an expression that is the path of an include (`G_TPL_PATH . 'x.js'`, `Finder::get_path(...)`) points to, as repository-relative
+	/// paths of files that exist. The constants and wrappers of the mapping file do the work (as for the includes of the index).
+	#[must_use]
+	pub fn paths_of(&self, rel_file: &str, expr: &str) -> Vec<String> {
+		let file = format!("{}/{rel_file}", self.root);
+		let mapping = include_resolver::Mapping {
+			root: Some(self.root.clone()),
+			constants: include_resolver::constants_for(&self.root, &self.raw, &file),
+			wrappers: include_resolver::wrappers_of(&self.raw),
+		};
+		let prefix = format!("{}/", self.root);
+		let mut paths: Vec<String> = Vec::new();
+		for statement in include_resolver::scan_line(&file, &format!("include {expr};"), &mapping) {
+			for (path, _) in statement.exact {
+				if let Some(rel) = path.strip_prefix(&prefix)
+					&& std::path::Path::new(&path).is_file()
+					&& !paths.iter().any(|p| p == rel)
+				{
+					paths.push(rel.to_owned());
+				}
+			}
+		}
+		paths
 	}
 
 	/// The file is under one of the `jsVendorPaths`.

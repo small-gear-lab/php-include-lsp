@@ -54,7 +54,7 @@ struct Loaders {
 	note: Option<String>,
 }
 
-/// Who loads a repository-relative script: the tags that point to it (`<script src>`, also those pushed onto `$_header['js']`) and
+/// Who loads a repository-relative script: the tags that point to it (`<script src>`, also those PHP pushes onto an array) and
 /// the PHP includes that put it into an inline script. `files` are the repository-relative files to look in.
 fn find_loaders(store: &Store, index: &Index, files: &[String], script: &str) -> Loaders {
 	let root = &store.cfg().root;
@@ -182,7 +182,9 @@ mod tests {
 		);
 		let dir = dir.canonicalize().unwrap();
 		let root = dir.to_string_lossy().into_owned();
-		let store = Store::new(Config::from_json(&root, &serde_json::json!({})));
+		// the arrays that this repository collects tags in are told by its settings
+		let settings = serde_json::json!({"jsPushArrays": ["$_header['js']"]});
+		let store = Store::new(Config::from_json(&root, &settings));
 		let mut index = Index::new(&root);
 		index.build();
 		(dir, store, index)
@@ -304,6 +306,53 @@ mod tests {
 		assert_eq!(
 			page_scripts(&store, &index, "other.php")["scripts"],
 			json!([])
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_file_that_php_reads_into_the_page_is_part_of_the_page() {
+		let (dir, store, index) = repo(
+			"query-embedded",
+			&[
+				(
+					"index.php",
+					"<?php\n$_header['js'][] = sprintf('<script id=\"loader\">%s</script>', file_get_contents(__DIR__ . '/js/loader.js'));\n\
+					 $_header['js'][] = file_get_contents(__DIR__ . '/tpl/embedded.tpl');\n\
+					 $_header['js'][] = sprintf(\"<link rel='prev' href='%s' />\", $url);\n",
+				),
+				(
+					"tpl/embedded.tpl",
+					"<script src=\"/js/more.js\"></script>\n",
+				),
+				("js/loader.js", "function loader() {}\n"),
+				("js/more.js", "function more() {}\n"),
+			],
+		);
+		let tags = file_tags(&store, &index, "index.php");
+		let routes: Vec<(&str, &str)> = tags["tags"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|t| (t["route"].as_str().unwrap(), t["kind"].as_str().unwrap()))
+			.collect();
+		// the file that is read into the inline script of the format, that inline script, the template that is read, and nothing for
+		// the `<link rel=prev>` (it is no resource)
+		assert_eq!(
+			routes,
+			[
+				("php_file_contents", "script"),
+				("php_array_push", "script"),
+				("php_file_contents", "script"),
+			],
+			"{tags}"
+		);
+		assert_eq!(tags["tags"][0]["src"]["local_path"], "js/loader.js");
+		assert_eq!(tags["tags"][0]["push_target"], "$_header['js']");
+		// the page has the script that is read in, and the scripts of the template that is read in
+		assert_eq!(
+			page_scripts(&store, &index, "index.php")["scripts"],
+			json!(["js/loader.js", "js/more.js"])
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}

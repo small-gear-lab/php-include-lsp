@@ -317,7 +317,7 @@ absolute or relative to the working directory):
   (`route`), where it loads from, who wrote it (`in-house` / `library` / `third-party`, by the `jsClasses` of the mapping file), whether
   the file exists (`target_status`), and the pages the file belongs to (`reach`). Inline scripts are listed with their size and their
   PHP expressions
-- `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those pushed onto `$_header['js']`),
+- `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those that PHP pushes onto an array a template prints),
   the PHP includes that put it into an inline script, and the pages they belong to. A script that does not exist is found by the URL
   of the tags (`x.js` that is served from `x.php`)
 - `page_scripts(file)`: the scripts of one page: for an entry point, the scripts loaded by everything it includes and the files that

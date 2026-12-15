@@ -67,7 +67,7 @@ that has one. The proxy tells the server that its workspace is the **mirror**. T
 ## Pages
 
 With `--pages` the proxy makes one project for each page. A page is an entry point (a file that nothing includes) and everything it
-includes: the scripts that the files load (`<script src>` and `$_header['js']` pushes), the scripts that PHP includes into an inline
+includes: the scripts that the files load (`<script src>` and the tags PHP pushes onto arrays), the scripts that PHP includes into an inline
 script (`<script><?php include 'x.js'; ?></script>`), and the files that have inline scripts or event attributes (`js_tags::PageCache`).
 The globals of a legacy page are one scope, so the project of a page is exactly the files the browser would run, whatever their order.
 
@@ -116,7 +116,7 @@ Limits of the pages:
 
 ## Not done yet
 
-- scripts that are written by a PHP string (`$_header['js'][] = '<script>...'`) are not part of the virtual document,
+- scripts that are written by a PHP string (`$tags[] = '<script>...'`) are not part of the virtual document,
 - incremental text synchronization (the client is asked to send the whole text),
 - the server is not told that a script it has open changed on disk (only what the client sends),
 - the includes in the branches of an `if` are not told apart.

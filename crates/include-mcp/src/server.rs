@@ -719,7 +719,7 @@ impl IncludeServer {
 	}
 
 	#[rmcp::tool(
-		description = "Who loads a JavaScript file: the script tags that point to it (also those pushed onto $_header['js']), the PHP includes that put it into an inline script, and the pages they belong to. The file must be in the repository."
+		description = "Who loads a JavaScript file: the script tags that point to it (also those that PHP pushes onto an array a template prints), the PHP includes that put it into an inline script, and the pages they belong to. The file must be in the repository."
 	)]
 	async fn who_loads_js(
 		&self,
