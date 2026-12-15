@@ -34,6 +34,20 @@ struct FileArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct FindArgs {
+	/// any file of the repository (its directory is searched), absolute or relative to the working directory
+	file: String,
+	/// a host (`taboola.com`), a global of an inline script (`_taboola`), a path or any text; matched without case
+	query: String,
+	/// `product` (default), `sample`, `vendor` or `any`
+	scope: Option<String>,
+	/// `in-house`, `library`, `third-party` or `unknown`
+	class: Option<String>,
+	/// how many matches are listed (default 100); the count is of all of them
+	limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct LineArgs {
 	/// PHP / template file, absolute or relative to the working directory
 	file: String,
@@ -284,6 +298,7 @@ fn coverage_text(root: &str, where_: &str, name: &str, result: &Value) -> String
 
 /// How many tags and loaders the text of an answer lists, and how many pages.
 const LISTED: usize = 60;
+const LISTED_FOUND: usize = 200;
 const PAGES_SHOWN: usize = 8;
 
 fn page_list(reach: &Value) -> String {
@@ -414,6 +429,76 @@ fn tags_text(file: &str, result: &Value) -> String {
 	}
 	if tags.len() > LISTED {
 		out.push(format!("  ... {} more", tags.len() - LISTED));
+	}
+	out.join("\n")
+}
+
+/// The text of a `find_js_tags` answer.
+fn found_text(result: &Value) -> String {
+	let query = result["query"].as_str().unwrap_or("");
+	let count = result["count"].as_u64().unwrap_or(0);
+	if count == 0 {
+		return format!(
+			"No tag matches \"{query}\" (scope {}{}).",
+			result["scope"].as_str().unwrap_or("product"),
+			result["class"]
+				.as_str()
+				.map_or_else(String::new, |c| format!(", class {c}"))
+		);
+	}
+	let mut out = vec![format!(
+		"{count} tag(s) match \"{query}\" in {} file(s) (scope {}{}):",
+		result["files"].as_u64().unwrap_or(0),
+		result["scope"].as_str().unwrap_or("product"),
+		result["class"]
+			.as_str()
+			.map_or_else(String::new, |c| format!(", class {c}"))
+	)];
+	for m in result["matches"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.take(LISTED_FOUND)
+	{
+		let matched: Vec<String> = m["matched"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.map(|f| {
+				format!(
+					"{}={}",
+					f["field"].as_str().unwrap_or(""),
+					f["value"].as_str().unwrap_or("")
+				)
+			})
+			.collect();
+		let size = m["inline_bytes"]
+			.as_u64()
+			.map_or_else(String::new, |b| format!(" inline {b}B"));
+		let scope = if m["site_scope"] == "product" {
+			String::new()
+		} else {
+			format!(" [{}]", m["site_scope"].as_str().unwrap_or(""))
+		};
+		out.push(format!(
+			"  {}:{}  {} ({} / {}){scope}{size}  {}",
+			m["file"].as_str().unwrap_or(""),
+			m["line"].as_u64().unwrap_or(0),
+			m["route"].as_str().unwrap_or(""),
+			m["class"].as_str().unwrap_or(""),
+			m["target_status"].as_str().unwrap_or(""),
+			matched.join(", ")
+		));
+	}
+	if result["truncated"].as_bool().unwrap_or(false) {
+		out.push("  ... more (raise `limit`); the files with the most matches:".to_owned());
+		for f in result["by_file"].as_array().into_iter().flatten().take(10) {
+			out.push(format!(
+				"    {} ({})",
+				f["file"].as_str().unwrap_or(""),
+				f["count"].as_u64().unwrap_or(0)
+			));
+		}
 	}
 	out.join("\n")
 }
@@ -730,6 +815,28 @@ impl IncludeServer {
 				let path = real_path(&args.file);
 				let reply = self.ask("who_loads_js", json!({"path": path})).await?;
 				let text = loaders_text(&reply.result);
+				Ok((text, reply))
+			})
+			.await
+	}
+
+	#[rmcp::tool(
+		description = "Where the tags of a host, a global or a path are: every <script> / <link> tag of the repository whose URL, host or search key, or whose inline script (the URLs in its strings, the globals it defines, the functions it calls at the top level: `window.twq`, `_taboola`, `yads_ad_ds`), has the text in it, with the file, the line, what matched, the class and whether the target exists. Filter by class (third-party) and scope (product by default). Facts of the current tree only; the history of a tag is a question for `git log -S` on its search keys."
+	)]
+	async fn find_js_tags(
+		&self,
+		Parameters(args): Parameters<FindArgs>,
+	) -> Result<CallToolResult, McpError> {
+		self
+			.answer(async {
+				let path = real_path(&args.file);
+				let reply = self
+					.ask(
+						"find_js_tags",
+						json!({"path": path, "query": args.query, "scope": args.scope, "class": args.class, "limit": args.limit}),
+					)
+					.await?;
+				let text = found_text(&reply.result);
 				Ok((text, reply))
 			})
 			.await

@@ -31,7 +31,7 @@ def repo_state(root):
 # ---- provisional answers while the index is being built ----
 many = {f'f{i}.php': '<?php\n$v = 1;\n' for i in range(400)}
 many['main.php'] = "<?php\n$x = 1;\ninclude ROOT . '/part.php';\n"
-many['part.php'] = "<?php\necho $x;\n"
+many['part.php'] = "<?php\necho $x;\n?><script src=\"https://cdn.taboola.com/x.js\"></script>\n"
 big = make_repo('big', many)
 big_part = os.path.join(big, 'part.php')
 assert c.call('open', {'folder': big})['roots'] == [big]
@@ -51,8 +51,14 @@ r = c.call('variable_coverage', {'path': big_part, 'line': 1, 'name': 'x'})
 assert r['meta']['provisional'] and r['meta']['state'] == 'indexing', r['meta']
 r = c.call('refine', {'path': big_part, 'diagnostics': [{'range': {'start': {'line': 1, 'character': 5}, 'end': {'line': 1, 'character': 7}}, 'severity': 1, 'code': 'P1008', 'message': "Undefined variable '$x'."}]})
 assert r['meta']['provisional'] and r['diagnostics'] == [], r
+# the script tags are read from the files that the index lists: while it is built the list is not whole, so the warm-up is not done
+# (it was marked done at once, and the questions about tags were answered from nothing for the life of the daemon)
+r = c.call('find_js_tags', {'path': big_part, 'query': 'taboola'})
+assert r['meta']['provisional'] and not r['meta']['js_warm'], r['meta']
 # once the edges are in, nothing is provisional any more
 assert c.call('wait', {'root': big, 'timeout': 30})['ready']
+r = c.call('find_js_tags', {'path': big_part, 'query': 'TABOOLA'})
+assert not r['meta']['provisional'] and r['meta']['js_warm'] and r['count'] == 1 and r['matches'][0]['file'] == 'part.php', r
 r = c.call('includers', {'path': big_part})
 assert not r['meta']['provisional'] and r['meta']['state'] == 'ready' and r['meta']['progress']['done'] == 402, r['meta']
 assert [(x['src'], x['label']) for x in r['includers']] == [(os.path.join(big, 'main.php'), 'exact')], r

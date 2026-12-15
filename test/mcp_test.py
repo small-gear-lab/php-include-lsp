@@ -41,7 +41,7 @@ def tool(tool_name, **args):
     return r['isError'], r['content'][0]['text']
 
 assert hello()['result']['serverInfo']['name'] == 'php-include-lsp'
-assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['include_tree', 'js_tags', 'page_scripts', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes', 'who_loads_js']
+assert sorted(t['name'] for t in rpc('tools/list')['result']['tools']) == ['find_js_tags', 'include_tree', 'js_tags', 'page_scripts', 'resolve_include', 'variable_coverage', 'variable_origin', 'who_includes', 'who_loads_js']
 err, t = tool('who_includes', file='part.php'); assert not err and 'exact     main.php:3' in t, t
 err, t = tool('resolve_include', file='main.php', line=3); assert not err and 'part.php' in t, t
 err, t = tool('variable_origin', file='leaf.php', line=2, name='$x'); assert 'main.php:2' in t and 'exact include edges' in t, t
@@ -64,6 +64,11 @@ err, t = tool('js_tags', file='main.php'); assert not err and 'No script or link
 err, t = tool('who_loads_js', file='js/lib.js')
 assert not err and 'is loaded from 1 place(s), on 1 page(s): index.php' in t and 'head.tpl:1' in t and 'tpl_script_tag' in t, t
 err, t = tool('who_loads_js', file='js/unused.js'); assert not err and 'Nothing loads js/unused.js' in t, t
+# where the tags that say something are: by a URL, and by the global of an inline script
+err, t = tool('find_js_tags', file='head.tpl', query='LIB.JS'); assert not err and '1 tag(s) match "LIB.JS"' in t and 'head.tpl:1' in t, t
+err, t = tool('find_js_tags', file='head.tpl', query='inline_value'); assert not err and 'global=inline_value' in t and 'inline_script' in t, t
+err, t = tool('find_js_tags', file='head.tpl', query='nothing-like-this'); assert not err and 'No tag matches' in t, t
+err, t = tool('find_js_tags', **{'file': 'head.tpl', 'query': 'lib.js', 'class': 'third-party'}); assert not err and 'No tag matches' in t and 'class third-party' in t, t
 err, t = tool('page_scripts', file='index.php')
 assert not err and 'Page index.php' in t and '  js/lib.js' in t and '  head.tpl' in t and 'branches of an `if`' in t, t
 err, t = tool('include_tree', file='part.php', depth=2); assert 'leaf.php:3' in t and 'main.php:3' in t, t

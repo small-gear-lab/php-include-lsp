@@ -187,6 +187,105 @@ fn find_loaders(store: &Store, index: &Index, files: &[String], script: &str) ->
 	found
 }
 
+/// What `find_tags` looks for.
+#[derive(Debug, Clone)]
+pub struct Find {
+	/// a host (`taboola.com`), a global (`_taboola`), a path or any text: matched without case against the URLs, the hosts, the search keys
+	/// of the tags and what the inline scripts say (`jsfacts`)
+	pub query: String,
+	/// `product` (the default), `sample`, `vendor` or `any`
+	pub scope: Option<String>,
+	/// `in-house`, `library`, `third-party` or `unknown`
+	pub class: Option<String>,
+	/// how many matches are listed (the count and the files are of all of them)
+	pub limit: usize,
+}
+
+/// The values of a record that a person looks for a tag by, with the name of each.
+fn findable(record: &Record) -> Vec<(&'static str, String)> {
+	let mut values: Vec<(&'static str, String)> = Vec::new();
+	if let Some(src) = &record.src {
+		values.push(("url", src.resolved.clone().unwrap_or_default()));
+		values.push(("raw", src.raw.clone()));
+		if let Some(host) = &src.host {
+			values.push(("host", host.clone()));
+		}
+		values.extend(src.search_keys.iter().map(|k| ("key", k.clone())));
+	}
+	if let Some(inline) = &record.inline {
+		values.extend(inline.facts.urls.iter().map(|v| ("inline_url", v.clone())));
+		values.extend(
+			inline
+				.facts
+				.hosts
+				.iter()
+				.map(|v| ("inline_host", v.clone())),
+		);
+		values.extend(inline.facts.globals.iter().map(|v| ("global", v.clone())));
+		values.extend(inline.facts.calls.iter().map(|v| ("call", v.clone())));
+	}
+	values.retain(|(_, v)| !v.is_empty());
+	values
+}
+
+/// Where the tags of a host or a global are: every tag whose URL, host, search key or inline script has `query` in it, with what matched.
+///
+/// The files are grouped, and the matches (up to `limit`) are listed. Needs every file to have been read (the daemon does it).
+#[must_use]
+pub fn find_tags(store: &Store, find: &Find) -> Value {
+	let needle = find.query.to_lowercase();
+	let scope = find.scope.as_deref().unwrap_or("product");
+	let mut snapshot = store.snapshot();
+	snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+	let mut matches: Vec<Value> = Vec::new();
+	let mut per_file: Vec<(String, usize)> = Vec::new();
+	let mut total = 0usize;
+	for (rel, scan) in &snapshot {
+		let mut in_file = 0usize;
+		for record in &scan.records {
+			if (scope != "any" && record.site_scope != scope)
+				|| find.class.as_deref().is_some_and(|c| record.class != c)
+			{
+				continue;
+			}
+			let mut seen: Vec<(&'static str, String)> = Vec::new();
+			for (field, value) in findable(record) {
+				if !needle.is_empty()
+					&& value.to_lowercase().contains(&needle)
+					&& !seen.iter().any(|(f, v)| *f == field && *v == value)
+				{
+					seen.push((field, value));
+				}
+			}
+			if seen.is_empty() {
+				continue;
+			}
+			total += 1;
+			in_file += 1;
+			if matches.len() < find.limit {
+				matches.push(json!({
+					"file": rel, "line": record.line, "route": record.route, "site_scope": record.site_scope,
+					"class": record.class, "class_reason": record.class_reason, "target_status": record.target_status,
+					"matched": seen.iter().take(4).map(|(f, v)| json!({"field": f, "value": v})).collect::<Vec<_>>(),
+					"search_keys": record.inline.as_ref().map(crate::Inline::search_keys).or_else(|| record.src.as_ref().map(|s| s.search_keys.clone())),
+					"inline_bytes": record.inline.as_ref().map(|i| i.bytes),
+				}));
+			}
+		}
+		if in_file > 0 {
+			per_file.push((rel.clone(), in_file));
+		}
+	}
+	per_file.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+	json!({
+		"query": find.query, "scope": scope, "class": find.class,
+		"count": total, "files": per_file.len(),
+		"by_file": per_file.iter().take(find.limit).map(|(f, n)| json!({"file": f, "count": n})).collect::<Vec<_>>(),
+		"matches": matches,
+		"truncated": total > matches.len(),
+	})
+}
+
 /// Who loads a repository-relative script, and the pages those places belong to.
 #[must_use]
 pub fn who_loads(store: &Store, index: &Index, files: &[String], script: &str) -> Value {
@@ -460,6 +559,72 @@ mod tests {
 			.unwrap();
 		assert_eq!(call["target_reason"]["code"], "captured_output", "{call}");
 		assert_eq!(call["target_reason"]["detail"], "end");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn the_tags_of_a_host_or_a_global_are_found_wherever_they_are_written() {
+		let (dir, store, _index) = repo(
+			"query-find",
+			&[
+				(
+					"head.tpl",
+					"<script>\nwindow._taboola = window._taboola || [];\n_taboola.push({article: 'auto'});\n</script>\n<script src=\"https://cdn.taboola.com/libtrc/x/loader.js\"></script>\n",
+				),
+				(
+					"foot.tpl",
+					"<script>\nvar s = document.createElement('script'); s.src = '//static.ads-twitter.com/uwt.js';\nwindow.twq = 1;\n</script>\n<script src=\"/js/own.js\"></script>\n",
+				),
+				("js/own.js", "function own() {}\n"),
+			],
+		);
+		for file in ["head.tpl", "foot.tpl"] {
+			store.get(file);
+		}
+		let find = |query: &str, class: Option<&str>| {
+			find_tags(
+				&store,
+				&Find {
+					query: query.to_owned(),
+					scope: None,
+					class: class.map(str::to_owned),
+					limit: 10,
+				},
+			)
+		};
+		// a host: the tag that loads it and the inline script that names it
+		let taboola = find("TABOOLA", None);
+		assert_eq!(taboola["count"], 2, "{taboola}");
+		assert_eq!(taboola["files"], 1);
+		let fields: Vec<&str> = taboola["matches"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|m| m["matched"].as_array().unwrap())
+			.filter_map(|f| f["field"].as_str())
+			.collect();
+		assert!(
+			fields.contains(&"host") && fields.contains(&"global"),
+			"{fields:?}"
+		);
+		// a global of an inline script, and the host in a string of one
+		assert_eq!(find("twq", None)["count"], 1);
+		let twitter = find("ads-twitter.com", None);
+		assert_eq!(twitter["matches"][0]["file"], "foot.tpl");
+		let twitter_fields: Vec<&str> = twitter["matches"][0]["matched"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter_map(|f| f["field"].as_str())
+			.collect();
+		assert!(
+			twitter_fields.contains(&"inline_host") && twitter_fields.contains(&"inline_url"),
+			"{twitter}"
+		);
+		// the class narrows it: the tag of the host is not in-house
+		assert_eq!(find("taboola", Some("in-house"))["count"], 1);
+		assert_eq!(find("own.js", Some("in-house"))["count"], 1);
+		assert_eq!(find("nothing-like-this", None)["count"], 0);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

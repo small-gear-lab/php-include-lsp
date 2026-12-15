@@ -140,8 +140,36 @@ have been read (the daemon reads them all before it answers `js_tags`).
 
 ### `inline`
 
-`null` for external references. For `inline_script`: `{"bytes": 812, "has_php": true, "php_exprs": ["json_encode($x)"]}`.
-The body itself is not part of the record: position and size only. (First version: count and position; the body is parsed in a later phase.)
+`null` for external references. For `inline_script`:
+
+```json
+{"bytes": 812, "has_php": true, "php_exprs": ["json_encode($x)"],
+ "urls": ["//static.ads-twitter.com/uwt.js"], "hosts": ["static.ads-twitter.com"],
+ "globals": ["twq"], "calls": ["twq"], "search_keys": ["static.ads-twitter.com/uwt.js", "twq"]}
+```
+
+The body itself is not part of the record. What it says without being parsed as JavaScript (`jsfacts.rs`, a lexical reading of the strings, the
+comments and the brackets; at most 20 of each):
+
+- `urls` / `hosts`: the URLs in its strings (`https://…`, `//host/…` that opens a string; `\/` is read as `/`; a PHP expression in one is `*`; no
+  fragment) and their hosts.
+- `globals`: what it defines as globals: `var`, `let`, `const`, `function` and `class` at the top level, `NAME = …` at the top level, and
+  `window.NAME = …` / `window['NAME'] = …` at any depth (`window._taboola = window._taboola || []`, `var yads_ad_ds = …`).
+- `calls`: what it calls at the top level (`NAME(…)`, `NAME.method(…)`, `window.NAME(…)`), without the names of the language, the browser and
+  jQuery (`twq('config', …)`, `_taboola.push(…)`).
+- `search_keys`: for `git log -S`: the URLs as written (no scheme, no query) and the globals of four characters or more.
+
+It is made for the snippets that the advertising and measurement services give, which are mostly inline: the host and the global they leave
+are what a person greps for. It is not a model of JavaScript (no regular expression literals, no scope below the top level).
+
+### Finding tags by what they say (`find_js_tags`)
+
+`js_tags::find_tags` (the daemon's `find_js_tags`, the MCP tool of the same name) answers "where are the tags of this host / this global / this
+path": every record whose URL (`url`, `raw`, `host`, `key`) or inline script (`inline_url`, `inline_host`, `global`, `call`) has the text in it,
+matched without case. `scope` (default `product`; `sample`, `vendor`, `any`) and `class` (`third-party`, ...) narrow it, `limit` (default 100)
+caps the list, and `count`, `files` and `by_file` are of all the matches. Every match has the file, the line, the route, the class, the
+status, what matched, and the search keys to give to `git log -S`. It needs every file to have been read; the daemon reads them when the
+index is whole (while the index is being built the answer is provisional).
 
 ### `reach`
 
@@ -303,7 +331,7 @@ Known gaps (not fixed yet):
 Not yet:
 - `event_attr` (`on*=`, `href="javascript:"`), `dom_create_element`, `dynamic_js_file` as a route of its own.
 - `sprintf(...)`, `file_get_contents(...)` and the like around a tag string.
-- the body of an inline script is not parsed (position and size only).
+- the body of an inline script is read lexically only (`inline`): there is no JavaScript parser, so no scopes below the top level.
 
 Library: besides the index,
 - `js_tags::inline_scripts(src)` returns the JavaScript of a file as byte ranges of the source: the bodies of inline scripts, the values

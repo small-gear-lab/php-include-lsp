@@ -317,8 +317,10 @@ absolute or relative to the working directory):
 - `include_tree(file, depth)`: what a file includes and what includes it, as trees (depth 2 by default, at most 5)
 - `js_tags(file)`: the `<script>` and `<link>` tags written in a template or PHP file: the line, how the tag gets into the page
   (`route`), where it loads from, who wrote it (`in-house` / `library` / `third-party`, by the `jsClasses` of the mapping file), whether
-  the file exists (`target_status`), and the pages the file belongs to (`reach`). Inline scripts are listed with their size and their
-  PHP expressions
+  the file exists (`target_status`), and the pages the file belongs to (`reach`). Inline scripts are listed with their size, their
+  PHP expressions, and what they say: the URLs and hosts in their strings, the globals they define and the functions they call
+- `find_js_tags(file, query)`: where the tags of a host, a global (`_taboola`, `twq`) or a path are, in the whole repository: the file, the line,
+  what matched (a URL, a host, or what an inline script says), the class and the status, narrowed by `class` (`third-party`) and `scope`
 - `who_loads_js(file)`: who loads a JavaScript file: the script tags that point to it (also those that PHP pushes onto an array a template prints),
   the PHP includes that put it into an inline script, and the pages they belong to. A script that does not exist is found by the URL
   of the tags (`x.js` that is served from `x.php`)
@@ -338,7 +340,7 @@ mapping file above it is an error (`no_mapping_file`): create the file with `php
 Script tags are not only in `.tpl` files: they are strings that PHP pushes onto an array (`$tags[] = '<script src=...>'`), a helper that
 returns a tag, a `file_get_contents()` of a snippet, a `document.write()`. The `js-tags` crate finds all of these and answers, for
 each tag, how it gets into the page (`route`), where it loads from, who wrote it (`in-house` / `library` / `third-party`), whether the
-file exists, and which pages it belongs to. The MCP tools `js_tags`, `who_loads_js` and `page_scripts` (above) ask it through the daemon;
+file exists, and which pages it belongs to. The MCP tools `js_tags`, `who_loads_js`, `find_js_tags` and `page_scripts` (above) ask it through the daemon;
 [docs/js-tags.md](docs/js-tags.md) has the record format and every setting. It knows facts of the tree that is checked out, not history:
 `git log -S` on the `search_keys` of a tag answers "since when".
 

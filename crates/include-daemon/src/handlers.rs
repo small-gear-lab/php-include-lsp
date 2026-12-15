@@ -224,6 +224,7 @@ impl Daemon {
 		let number = |key: &str| p.get(key).and_then(Value::as_u64);
 		repo.ensure_scanned(path); // while the index is being built: this file's own edges are there at once
 		if method == "who_loads_js"
+			|| method == "find_js_tags"
 			|| method == "js_tags"
 			|| method == "page_scripts"
 			|| (method == "js_entries"
@@ -288,6 +289,15 @@ impl Daemon {
 				js_tags::who_loads(&repo.js, &index, &files, &rel)
 			}
 			"page_scripts" => js_tags::page_scripts(&repo.js, &index, &rel),
+			"find_js_tags" => js_tags::find_tags(
+				&repo.js,
+				&js_tags::Find {
+					query: text("query").unwrap_or("").to_owned(),
+					scope: text("scope").map(str::to_owned),
+					class: text("class").map(str::to_owned),
+					limit: number("limit").map_or(100, |n| usize::try_from(n).unwrap_or(100)),
+				},
+			),
 			"js_entries" => {
 				let files = Repo::js_files(&index, &repo.root);
 				json!({"entries": js_tags::entries_of(&repo.js, &index, &files, &rel)})

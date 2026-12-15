@@ -4,6 +4,7 @@
 
 mod config;
 mod helper;
+mod jsfacts;
 mod page;
 mod query;
 mod reach;
@@ -22,8 +23,9 @@ use tree_sitter::{Language, Node, Parser, Tree};
 pub use config::{Config, Rule};
 pub use helper::{Forward, HelperIndex, HelperTag};
 pub use include_index::Index;
+pub use jsfacts::JsFacts;
 pub use page::{PageCache, PageSet};
-pub use query::{Annotator, entries_of, file_tags, page_scripts, who_loads};
+pub use query::{Annotator, Find, entries_of, file_tags, find_tags, page_scripts, who_loads};
 pub use reach::{Reach, ReachCache};
 pub use resolve::Reason;
 use resolve::{Src, classify, resolve};
@@ -121,6 +123,33 @@ pub struct Inline {
 	pub bytes: usize,
 	pub has_php: bool,
 	pub php_exprs: Vec<String>,
+	/// the URLs in the strings of the script, the globals it defines and the names it calls (see `jsfacts`)
+	pub facts: JsFacts,
+}
+
+impl Inline {
+	/// Strings to give to `git log -S` / `rg`: the URLs as they are written (no scheme, no query) and the globals.
+	#[must_use]
+	pub fn search_keys(&self) -> Vec<String> {
+		let mut keys: Vec<String> = Vec::new();
+		for url in &self.facts.urls {
+			let bare = url
+				.split_once("//")
+				.map_or(url.as_str(), |(_, rest)| rest)
+				.split('?')
+				.next()
+				.unwrap_or("");
+			if !bare.is_empty() && !keys.iter().any(|k| k == bare) {
+				keys.push(bare.to_owned());
+			}
+		}
+		for name in &self.facts.globals {
+			if name.len() >= 4 && !keys.contains(name) {
+				keys.push(name.clone());
+			}
+		}
+		keys
+	}
 }
 
 impl Record {
@@ -167,6 +196,8 @@ impl Record {
 			"attrs": attrs,
 			"inline": self.inline.as_ref().map(|i| json!({
 				"bytes": i.bytes, "has_php": i.has_php, "php_exprs": i.php_exprs,
+				"urls": i.facts.urls, "hosts": i.facts.hosts, "globals": i.facts.globals, "calls": i.facts.calls,
+				"search_keys": i.search_keys(),
 			})),
 			"emitted_by": (!self.emitted_by.is_empty()).then(|| self.emitted_by.iter().map(|p| json!({"file": p.file, "line": p.line})).collect::<Vec<_>>()),
 			"reach": self.reach.as_ref().map(|r| json!({
@@ -234,6 +265,7 @@ fn inline_of(tpl: &Template, body: &Range<usize>) -> Inline {
 		bytes: text.len(),
 		has_php: text.contains(template::OPEN),
 		php_exprs: exprs,
+		facts: jsfacts::facts(text),
 	}
 }
 
