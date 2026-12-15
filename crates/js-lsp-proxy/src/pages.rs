@@ -7,7 +7,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use js_tags::{Config, Index, PageCache, ReachCache, scan_file};
+use js_tags::{Config, Index, PageCache, ReachCache, Store};
 
 use crate::{
 	mirror::is_template,
@@ -18,7 +18,7 @@ use crate::{
 const MAX_ENTRIES: usize = 20;
 
 struct Built {
-	cfg: &'static Config,
+	store: &'static Store,
 	index: &'static Index,
 	pages: PageCache<'static>,
 	reach: ReachCache<'static>,
@@ -47,14 +47,14 @@ impl RepoPages {
 				..Config::default()
 			});
 			// the index lives as long as the proxy does
-			let cfg: &'static Config = Box::leak(Box::new(cfg));
-			let mut index = Index::new(&cfg.root);
+			let store: &'static Store = Box::leak(Box::new(Store::new(cfg)));
+			let mut index = Index::new(&store.cfg().root);
 			index.build();
 			let index: &'static Index = Box::leak(Box::new(index));
 			Built {
-				cfg,
+				store,
 				index,
-				pages: PageCache::new(index, cfg),
+				pages: PageCache::new(index, store),
 				reach: ReachCache::new(index),
 				loaders: None,
 			}
@@ -65,14 +65,14 @@ impl RepoPages {
 impl Built {
 	fn loaders_of(&mut self, script: &str) -> Vec<String> {
 		if self.loaders.is_none() {
-			let root = format!("{}/", self.cfg.root);
+			let root = format!("{}/", self.store.cfg().root);
 			let mut map: HashMap<String, Vec<String>> = HashMap::new();
 			for file in self.index.list_files() {
 				let Some(rel) = file.strip_prefix(&root) else {
 					continue;
 				};
-				for record in scan_file(self.cfg, rel) {
-					if let Some(path) = record.src.and_then(|s| s.local_path) {
+				for record in &self.store.get(rel).records {
+					if let Some(path) = record.src.as_ref().and_then(|s| s.local_path.clone()) {
 						let sites = map.entry(path).or_default();
 						if !sites.iter().any(|s| s == rel) {
 							sites.push(rel.to_owned());

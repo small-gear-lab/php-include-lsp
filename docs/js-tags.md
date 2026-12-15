@@ -197,6 +197,11 @@ Library: besides the index,
   PHP includes into an inline script (`<script><?php include 'x.js'; ?></script>`), and the files that have inline code. The order is not
   kept (the globals of a page are one scope); includes with a variable are counted, not followed.
 
+- `js_tags::Store` keeps what is read from the files (the records and whether a file has inline code) until a file's modification
+  time or size changes. The daemon holds one for each repository and fills it right after the include index, so the questions below
+  are answered from memory: `js_tags::file_tags`, `js_tags::who_loads` and `js_tags::page_scripts` are what the MCP tools `js_tags`,
+  `who_loads_js` and `page_scripts` ask (see the README).
+
 Run: `js-tags-scan --root <repository> [--no-reach]` (JSON Lines on stdout; files are those of `git ls-files '*.php' '*.tpl'`). Building the
 include index for `reach` takes most of the time (about 11 s for mansion-review.jp); `--no-reach` skips it (about 4 s).
 

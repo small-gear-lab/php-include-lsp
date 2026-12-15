@@ -5,12 +5,12 @@
 //! `<script src>` of its tags, also those pushed onto `$_header['js']`) and whether it has inline scripts or event attributes.
 //! The order is not kept: the globals of a page are one scope, whatever the order of the scripts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use include_index::Index;
 use include_resolver::Label;
 
-use crate::{Config, inline_scripts, scan_file};
+use crate::Store;
 
 /// The most files one page may have; the include graph of a legacy repository can be much larger than any page.
 const MAX_FILES: usize = 2000;
@@ -29,66 +29,28 @@ pub struct PageSet {
 	pub fuzzy_skipped: usize,
 }
 
-#[derive(Debug, Clone, Default)]
-struct Facts {
-	scripts: Vec<String>,
-	has_inline: bool,
-}
-
 fn is_javascript(path: &str) -> bool {
 	std::path::Path::new(path)
 		.extension()
 		.is_some_and(|e| e.eq_ignore_ascii_case("js"))
 }
 
-/// Computes the `PageSet` of entry points; what is read from a file is kept.
+/// Computes the `PageSet` of entry points; what is read from the files is kept by the `Store`.
 pub struct PageCache<'a> {
 	index: &'a Index,
-	cfg: &'a Config,
-	facts: HashMap<String, Facts>,
+	store: &'a Store,
 }
 
 impl<'a> PageCache<'a> {
 	#[must_use]
-	pub fn new(index: &'a Index, cfg: &'a Config) -> Self {
-		Self {
-			index,
-			cfg,
-			facts: HashMap::new(),
-		}
-	}
-
-	fn facts_of(&mut self, rel: &str) -> Facts {
-		if let Some(known) = self.facts.get(rel) {
-			return known.clone();
-		}
-		let mut scripts: Vec<String> = Vec::new();
-		for record in scan_file(self.cfg, rel) {
-			let local = record
-				.src
-				.as_ref()
-				.filter(|_| record.kind == "script")
-				.and_then(|src| src.local_path.clone());
-			if let Some(path) = local
-				&& is_javascript(&path)
-				&& !scripts.contains(&path)
-			{
-				scripts.push(path);
-			}
-		}
-		let text = std::fs::read(format!("{}/{rel}", self.cfg.root)).unwrap_or_default();
-		let has_inline = !inline_scripts(&String::from_utf8_lossy(&text)).is_empty();
-		let facts = Facts {
-			scripts,
-			has_inline,
-		};
-		self.facts.insert(rel.to_owned(), facts.clone());
-		facts
+	pub const fn new(index: &'a Index, store: &'a Store) -> Self {
+		Self { index, store }
 	}
 
 	/// The page of an entry point (a repository-relative file).
-	pub fn page_set(&mut self, entry: &str) -> PageSet {
-		let root = format!("{}/", self.cfg.root);
+	#[must_use]
+	pub fn page_set(&self, entry: &str) -> PageSet {
+		let root = format!("{}/", self.store.cfg().root);
 		let mut page = PageSet {
 			entry: entry.to_owned(),
 			..PageSet::default()
@@ -96,13 +58,21 @@ impl<'a> PageCache<'a> {
 		let mut seen: HashSet<String> = HashSet::from([entry.to_owned()]);
 		let mut queue = vec![entry.to_owned()];
 		while let Some(rel) = queue.pop() {
-			let facts = self.facts_of(&rel);
-			for script in facts.scripts {
-				if !page.scripts.contains(&script) {
-					page.scripts.push(script);
+			let scan = self.store.get(&rel);
+			for record in &scan.records {
+				let local = record
+					.src
+					.as_ref()
+					.filter(|_| record.kind == "script")
+					.and_then(|src| src.local_path.clone());
+				if let Some(path) = local
+					&& is_javascript(&path)
+					&& !page.scripts.contains(&path)
+				{
+					page.scripts.push(path);
 				}
 			}
-			if facts.has_inline {
+			if scan.has_inline {
 				page.templates.push(rel.clone());
 			}
 			page.files += 1;
@@ -136,6 +106,8 @@ impl<'a> PageCache<'a> {
 #[cfg(test)]
 mod tests {
 	use std::{fs, path::PathBuf, process::Command};
+
+	use crate::Config;
 
 	use super::*;
 
@@ -177,7 +149,8 @@ mod tests {
 		let cfg = Config::from_json(&root, &serde_json::json!({}));
 		let mut index = Index::new(&root);
 		index.build();
-		let page = PageCache::new(&index, &cfg).page_set("index.php");
+		let store = Store::new(cfg);
+		let page = PageCache::new(&index, &store).page_set("index.php");
 		assert_eq!(page.scripts, ["js/inc.js"], "{page:?}");
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -209,8 +182,8 @@ mod tests {
 		let cfg = Config::from_json(&root, &serde_json::json!({}));
 		let mut index = Index::new(&root);
 		index.build();
-		let mut cache = PageCache::new(&index, &cfg);
-		let page = cache.page_set("index.php");
+		let store = Store::new(cfg);
+		let page = PageCache::new(&index, &store).page_set("index.php");
 		assert_eq!(page.scripts, ["js/lib.js"], "{page:?}");
 		assert_eq!(page.templates, ["tpl/body.tpl"], "{page:?}");
 		assert_eq!(page.files, 3);

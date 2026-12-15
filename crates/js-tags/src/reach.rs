@@ -79,6 +79,16 @@ impl<'a> ReachCache<'a> {
 		entries
 	}
 
+	/// Every entry point reached through exact and candidate edges (repository-relative), not only the first ten.
+	pub fn entries(&mut self, rel: &str) -> BTreeSet<String> {
+		let root = format!("{}/", self.index.root);
+		self
+			.entries_above(&format!("{root}{rel}"), false)
+			.into_iter()
+			.map(|e| e.strip_prefix(&root).unwrap_or(&e).to_owned())
+			.collect()
+	}
+
 	/// The pages of a repository-relative file.
 	pub fn reach(&mut self, rel: &str) -> Reach {
 		if let Some(known) = self.memo.get(rel) {

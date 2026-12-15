@@ -4,8 +4,10 @@
 
 mod config;
 mod page;
+mod query;
 mod reach;
 mod resolve;
+mod store;
 mod tag;
 mod template;
 
@@ -17,8 +19,10 @@ use tree_sitter::{Language, Node, Parser, Tree};
 pub use config::{Config, Rule};
 pub use include_index::Index;
 pub use page::{PageCache, PageSet};
+pub use query::{file_tags, page_scripts, who_loads};
 pub use reach::{Reach, ReachCache};
 use resolve::{Src, classify, resolve};
+pub use store::{FileScan, Store};
 use tag::{Hit, Kind, scan_code_attributes, scan_document_write, scan_tags};
 pub use template::Island;
 use template::{Template, eval_expr, html_template};
@@ -34,7 +38,7 @@ pub(crate) fn canon(expr: &str) -> String {
 }
 
 /// One tag site.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Record {
 	pub file: String,
 	pub line: usize,
@@ -58,7 +62,7 @@ pub struct Record {
 	pub reach: Option<Reach>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Inline {
 	pub bytes: usize,
 	pub has_php: bool,
@@ -404,7 +408,13 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 	let Ok(bytes) = fs::read(Path::new(&cfg.root).join(rel)) else {
 		return Vec::new();
 	};
-	let src = String::from_utf8_lossy(&bytes);
+	scan_source(cfg, rel, &String::from_utf8_lossy(&bytes))
+}
+
+/// The tags of a file whose text is already read.
+#[must_use]
+pub fn scan_source(cfg: &Config, rel: &str, src: &str) -> Vec<Record> {
+	let src = src.to_owned();
 	let ctx = Ctx {
 		cfg,
 		file: rel,
