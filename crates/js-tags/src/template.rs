@@ -7,8 +7,17 @@ use tree_sitter::{Node, Tree};
 pub const OPEN: char = '\u{1}';
 pub const CLOSE: char = '\u{2}';
 
+/// A PHP island of a file: its byte range in the source, and whether it prints something (`<?= ?>`, `echo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Island {
+	pub range: std::ops::Range<usize>,
+	pub prints: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Template {
+	/// the PHP islands of an HTML template, in the order of its placeholders (`vars[i]` is printed by `islands[i]`)
+	pub islands: Vec<Island>,
 	pub text: String,
 	/// the source text of each placeholder, in order
 	pub vars: Vec<String>,
@@ -20,6 +29,12 @@ impl Template {
 	fn push_lit(&mut self, s: &str, src_off: usize) {
 		self.map.push((self.text.len(), src_off));
 		self.text.push_str(s);
+	}
+
+	fn push_island(&mut self, expr: &str, range: std::ops::Range<usize>, prints: bool) {
+		let start = range.start;
+		self.islands.push(Island { range, prints });
+		self.push_var(expr, start);
 	}
 
 	fn push_var(&mut self, expr: &str, src_off: usize) {
@@ -82,27 +97,32 @@ fn find_php_open(src: &str, from: usize) -> Option<(usize, usize, bool)> {
 }
 
 /// The expression a PHP island prints: after the last `echo` of `<?php ... ?>`, or the whole of `<?= ... ?>`.
-fn island_expr(code: &str, short_echo: bool) -> String {
+fn island_expr(code: &str, short_echo: bool) -> (String, bool) {
 	let mut expr = code.trim();
-	if !short_echo
-		&& let Some(i) = expr.rfind("echo")
-		&& expr[..i]
-			.chars()
-			.next_back()
-			.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
-		&& expr[i + 4..].starts_with(|c: char| c.is_whitespace() || c == '(')
-	{
+	let echo_at = if short_echo {
+		None
+	} else {
+		expr.rfind("echo").filter(|&i| {
+			expr[..i]
+				.chars()
+				.next_back()
+				.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+				&& expr[i + 4..].starts_with(|c: char| c.is_whitespace() || c == '(')
+		})
+	};
+	if let Some(i) = echo_at {
 		expr = expr[i + 4..].trim();
 	}
-	expr
+	let expr = expr
 		.trim_end_matches(';')
 		.split_whitespace()
 		.collect::<Vec<_>>()
-		.join(" ")
+		.join(" ");
+	(expr, short_echo || echo_at.is_some())
 }
 
 /// What a PHP island between two pieces of HTML prints: the gap runs from `<?php` / `<?=` to the `?>` that is followed by HTML.
-fn gap_expr(gap: &str) -> String {
+fn gap_expr(gap: &str) -> (String, bool) {
 	let short_echo = gap.starts_with("<?=");
 	let code = gap
 		.strip_prefix("<?=")
@@ -148,12 +168,16 @@ fn html_template_of_tree(src: &str, tree: &Tree) -> Template {
 				island = Some(range.start);
 			}
 		} else if let Some(start) = island.take() {
-			t.push_var(&gap_expr(&src[start..range.end]), start);
+			let (expr, prints) = gap_expr(&src[start..range.end]);
+			t.push_island(&expr, start..range.end, prints);
 			pos = range.end;
 		}
 	}
 	match island {
-		Some(start) => t.push_var(&gap_expr(&src[start..]), start),
+		Some(start) => {
+			let (expr, prints) = gap_expr(&src[start..]);
+			t.push_island(&expr, start..src.len(), prints);
+		}
 		None => t.push_lit(&src[pos..], pos),
 	}
 	t
@@ -181,7 +205,8 @@ fn html_template_lexical(src: &str) -> Template {
 		let end = src[code_start..]
 			.find("?>")
 			.map_or(src.len(), |i| code_start + i);
-		t.push_var(&island_expr(&src[code_start..end], short_echo), open);
+		let (expr, prints) = island_expr(&src[code_start..end], short_echo);
+		t.push_island(&expr, open..(end + 2).min(src.len()), prints);
 		pos = (end + 2).min(src.len());
 	}
 	t

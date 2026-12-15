@@ -18,6 +18,7 @@ pub use include_index::Index;
 pub use reach::{Reach, ReachCache};
 use resolve::{Src, classify, resolve};
 use tag::{Hit, Kind, scan_document_write, scan_tags};
+pub use template::Island;
 use template::{Template, eval_expr, html_template};
 
 /// `$_root[url]`, `{$_root['url']}`, `$_root["url"]` -> `$_root['url']`
@@ -437,4 +438,72 @@ pub fn scan_file(cfg: &Config, rel: &str) -> Vec<Record> {
 	}
 	out.sort_by_key(|r| (r.line, r.col));
 	out
+}
+
+/// An inline `<script>` of a file, as byte ranges of the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineScript {
+	/// what is between `<script ...>` and `</script>`
+	pub body: Range<usize>,
+	/// the PHP islands in the body, in order
+	pub islands: Vec<Island>,
+}
+
+/// The inline scripts of a `.tpl` / `.php` file (`<script>` without `src`), in order.
+/// The body of a script that is only written by a PHP string (`$_header['js'][] = '<script>...'`) is not found here.
+#[must_use]
+pub fn inline_scripts(src: &str) -> Vec<InlineScript> {
+	if !src.to_ascii_lowercase().contains("<script") {
+		return Vec::new();
+	}
+	let tree = parse_php(src);
+	let tpl = html_template(src, tree.as_ref());
+	let mut scripts = Vec::new();
+	for hit in scan_tags(&tpl.text) {
+		let Some(body) = hit.body else { continue };
+		let islands = tpl.text[body.clone()]
+			.match_indices(template::OPEN)
+			.filter_map(|(at, _)| {
+				let number: String = tpl.text[body.start + at + 1..]
+					.chars()
+					.take_while(|&c| c != template::CLOSE)
+					.collect();
+				number.parse::<usize>().ok()
+			})
+			.filter_map(|i| tpl.islands.get(i).cloned())
+			.collect();
+		scripts.push(InlineScript {
+			body: tpl.source_offset(body.start)..tpl.source_offset(body.end),
+			islands,
+		});
+	}
+	scripts
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn inline_scripts_are_found_with_their_php_islands() {
+		let src = "<p>x</p>\n<script type=\"text/javascript\">\nvar a = <?php echo json_encode($x); ?>;\n<?php if ($y) { ?>b();<?php } ?>\n</script>\n<script src=\"/a.js\"></script>";
+		let scripts = inline_scripts(src);
+		assert_eq!(scripts.len(), 1);
+		let body = &src[scripts[0].body.clone()];
+		assert!(body.starts_with("\nvar a = <?php"), "{body:?}");
+		assert!(body.ends_with("<?php } ?>\n"), "{body:?}");
+		let islands: Vec<(&str, bool)> = scripts[0]
+			.islands
+			.iter()
+			.map(|i| (&src[i.range.clone()], i.prints))
+			.collect();
+		assert_eq!(
+			islands,
+			[
+				("<?php echo json_encode($x); ?>", true),
+				("<?php if ($y) { ?>", false),
+				("<?php } ?>", false)
+			]
+		);
+	}
 }
