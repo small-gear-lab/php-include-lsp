@@ -193,6 +193,12 @@ Added to the existing `.intelephense-inject.json`:
 - `jsProxyPrefixes`: URL prefixes of the site (no leading slash, e.g. `knowhow/column/`) that the web server hands to another system, such
   as WordPress or another repository behind a proxy. A URL of the site that has no file and starts with one is `proxied`, not `missing`
   (a file that exists is still `exists`). The settings of the web server are not read: the prefixes are told here.
+- `jsUrlPrefix`: the part of the URL that comes before what `jsWebRoot` holds, for a site that is served below a path (`shinchiku/`: the web
+  root is `https://www.example.jp/shinchiku/`). A URL of the site that starts with it is looked for in the web root with the prefix taken off
+  (`/shinchiku/js/form.js` is `<jsWebRoot>js/form.js`), and one that does not start with it (`/js/form.js`, or the same under the host of the
+  site) is **another system's**: `target_status: proxied`, whatever file of that name the web root has. It is the reverse of `jsProxyPrefixes`
+  (the prefixes that are another system's below this web root). A path that starts with a variable is looked for as it is (the variable may
+  hold the prefix: `jsVars` can then say `$_root['url']` is `/shinchiku/`). `search_keys` stay as written, with the prefix.
 - `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
   `site_scope: "sample"`.
 - `jsPushArrays`: the arrays that PHP code collects tags in and a template prints (`["$_header['js']", "$_header['style']"]` in a repository

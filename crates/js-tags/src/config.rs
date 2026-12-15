@@ -38,6 +38,9 @@ pub struct Config {
 	pub rewrites: Rewrites,
 	/// URL prefixes (no leading slash) that another system serves, e.g. through a proxy of the web server (`jsProxyPrefixes`)
 	pub proxy_prefixes: Vec<String>,
+	/// the part of the URL that comes before what `jsWebRoot` holds (`shinchiku/` when the site is served at `/shinchiku/`; empty: the web root is `/`).
+	/// A URL of the site that does not start with it is another system's (`jsUrlPrefix`)
+	pub url_prefix: String,
 	/// the arrays that PHP code collects tags in and a template prints (`jsPushArrays`, e.g. `$_header['js']`): what is pushed onto them
 	/// that is not a tag but a call of a helper is recorded as a call (`helper_returns_tag`)
 	pub push_arrays: Vec<String>,
@@ -125,6 +128,12 @@ impl Config {
 				.iter()
 				.map(|a| crate::normalize_array(a))
 				.collect(),
+			url_prefix: cfg
+				.get("jsUrlPrefix")
+				.and_then(Value::as_str)
+				.map(|p| with_slash(p.trim_matches('/')))
+				.filter(|p| p != "/")
+				.unwrap_or_default(),
 			proxy_prefixes: strings(cfg.get("jsProxyPrefixes"))
 				.iter()
 				.map(|p| p.trim_start_matches('/').to_owned())

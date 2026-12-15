@@ -344,7 +344,7 @@ file exists, and which pages it belongs to. The MCP tools `js_tags`, `who_loads_
 
 **Settings.** Everything that is specific to a repository (the web root, the variables of a URL, which hosts are libraries, the arrays
 that tags are pushed onto, the directories of third-party code) is in the mapping file: `jsWebRoot`, `jsOwnHosts`, `jsVars`,
-`jsClasses`, `jsPushArrays`, `jsSamplePaths`, `jsVendorPaths`, `jsProxyPrefixes` and `jsHtaccess`. The tool names none of them itself. A
+`jsClasses`, `jsPushArrays`, `jsSamplePaths`, `jsVendorPaths`, `jsProxyPrefixes`, `jsUrlPrefix` and `jsHtaccess`. The tool names none of them itself. A
 new repository does not need them written by hand:
 
 ```sh

@@ -387,9 +387,20 @@ fn rewrite_note(url: &str, hit: &Hit, exists: bool) -> String {
 fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Config) {
 	src.own = true;
 	// `/../a.js` cannot leave the web root
-	let web = normalize(&path);
+	let written = normalize(&path);
+	// the site is served below `jsUrlPrefix`: what is under it is looked for in the web root, what is not belongs to another system
+	// (a path that starts with a variable may have the prefix in it: it is looked for as it is)
+	let (web, foreign) = match written.strip_prefix(cfg.url_prefix.as_str()) {
+		Some(rest) if !cfg.url_prefix.is_empty() => (rest.to_owned(), false),
+		_ => (
+			written.clone(),
+			!cfg.url_prefix.is_empty() && !written.starts_with('*'),
+		),
+	};
 	let repo_rel = normalize(&format!("{}{web}", cfg.web_root));
-	if !web.contains('*') {
+	if foreign {
+		// nothing of this system
+	} else if !web.contains('*') {
 		if is_file(cfg, &repo_rel) {
 			src.local_path = Some(repo_rel);
 		} else if let Some(hit) = cfg.rewrites.apply(&web) {
@@ -423,11 +434,18 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 		(None, Some(h)) => format!("https://{h}{path}"),
 		(None, None) => path,
 	});
-	src.target = match (src.local_path.is_some(), web.contains('*')) {
-		(true, _) => "exists",
-		(false, true) => "unresolved",
-		(false, false) => "missing",
+	src.target = match (src.local_path.is_some(), web.contains('*'), foreign) {
+		(_, _, true) => "proxied",
+		(true, _, _) => "exists",
+		(false, true, _) => "unresolved",
+		(false, false, _) => "missing",
 	};
+	if foreign {
+		src.note = Some(format!(
+			"{written} is not under {} (jsUrlPrefix): another system serves it",
+			cfg.url_prefix
+		));
+	}
 	if src.local_path.is_none()
 		&& let Some(prefix) = cfg
 			.proxy_prefixes
@@ -440,8 +458,9 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 			"{web} is served by another system (jsProxyPrefixes: {prefix})"
 		));
 	}
-	src.search_keys = keys_of(&web);
-	src.web_path = Some(web);
+	// the keys are the URL as it is written, the path is the one in the web root
+	src.search_keys = keys_of(&written);
+	src.web_path = Some(if foreign { written } else { web });
 }
 
 /// A relative URL (its variables without a value are probed) that a rewrite rule can take from some directory: the file and the remark.
@@ -889,6 +908,38 @@ mod tests {
 		assert_eq!(run_in(&cfg, "/js/tc/tracking.php", &[]).target, "exists");
 		// ... and a URL outside the prefixes is as before
 		assert_eq!(run_in(&cfg, "/css/none.css", &[]).target, "missing");
+	}
+
+	#[test]
+	fn a_site_served_below_a_prefix_looks_for_what_is_under_it_and_the_rest_is_another_systems() {
+		let mut cfg = ruled("url-prefix", "");
+		std::fs::create_dir_all(std::path::Path::new(&cfg.root).join("js")).unwrap();
+		std::fs::write(std::path::Path::new(&cfg.root).join("js/form.js"), "").unwrap();
+		cfg.own_hosts = vec!["www.example.jp".to_owned()];
+		cfg.url_prefix = "shinchiku/".to_owned();
+		// under the prefix: the prefix is taken off, and the file is in the web root
+		let s = run_in(&cfg, "/shinchiku/js/form.js", &[]);
+		assert_eq!(
+			(s.target, s.local_path.as_deref()),
+			("exists", Some("js/form.js"))
+		);
+		assert_eq!(s.web_path.as_deref(), Some("js/form.js"));
+		// the keys are the URL as it is written
+		assert_eq!(s.search_keys, ["shinchiku/js/form.js"]);
+		// ... under the host of the site too
+		let s = run_in(&cfg, "https://www.example.jp/shinchiku/js/form.js", &[]);
+		assert_eq!(s.target, "exists");
+		// not under the prefix: another system's, though a file of that name is in the web root
+		let s = run_in(&cfg, "https://www.example.jp/js/form.js", &[]);
+		assert_eq!((s.target, s.local_path.as_deref()), ("proxied", None));
+		assert!(s.note.as_deref().unwrap().contains("jsUrlPrefix"));
+		assert_eq!(run_in(&cfg, "/js/form.js", &[]).target, "proxied");
+		// the prefix in a variable (`$_root['url']` is `/shinchiku/` at run time): the URL is looked for as it is
+		let s = run_in(&cfg, "\u{1}0\u{2}js/form.js", &["$_root['url']"]);
+		assert_ne!(s.target, "proxied");
+		// without the setting nothing changes
+		cfg.url_prefix = String::new();
+		assert_eq!(run_in(&cfg, "/js/form.js", &[]).target, "exists");
 	}
 
 	#[test]
