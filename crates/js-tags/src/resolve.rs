@@ -4,6 +4,7 @@ use std::{collections::HashMap, path::Path};
 
 use crate::{
 	Config, canon,
+	rewrite::Hit,
 	template::{CLOSE, OPEN, Template},
 };
 
@@ -350,6 +351,39 @@ fn give_reason(src: &mut Src, unknown_vars: &[String], too_many: bool) {
 }
 
 /// A URL of this site: look for its file (`path` starts with `/`; `absolute` is the full URL if there was a host).
+/// The rule that serves a URL whose variables have no value, tried with the probes; the file, the rule and the URL as tried.
+fn probe_rewrite(cfg: &Config, web: &str) -> Option<(String, Hit, String)> {
+	PROBES.iter().find_map(|probe| {
+		let probed = web.replace('*', probe);
+		let hit = cfg.rewrites.apply(&probed)?;
+		Some((rewrite_target(cfg, &hit)?, hit, probed))
+	})
+}
+
+/// What is put in place of a variable that has no value when a URL is tried against the rewrite rules.
+const PROBES: [&str; 2] = ["1", "a"];
+
+/// The repository file a rewrite rule serves a URL from, if it exists.
+fn rewrite_target(cfg: &Config, hit: &Hit) -> Option<String> {
+	let file = normalize(&format!("{}{}", cfg.web_root, hit.target));
+	is_file(cfg, &file).then_some(file)
+}
+
+fn rewrite_note(url: &str, hit: &Hit, exists: bool) -> String {
+	format!(
+		"{url} is rewritten to {} by {}:{}{}{}",
+		hit.target,
+		hit.file,
+		hit.line,
+		if hit.conditional {
+			" (after a RewriteCond)"
+		} else {
+			""
+		},
+		if exists { "" } else { ", which does not exist" }
+	)
+}
+
 fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Config) {
 	src.own = true;
 	// `/../a.js` cannot leave the web root
@@ -358,6 +392,18 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 	if !web.contains('*') {
 		if is_file(cfg, &repo_rel) {
 			src.local_path = Some(repo_rel);
+		} else if let Some(hit) = cfg.rewrites.apply(&web) {
+			// a RewriteRule of the .htaccess serves the URL from another file
+			let file = rewrite_target(cfg, &hit);
+			src.note = Some(rewrite_note(&web, &hit, file.is_some()));
+			if file.is_some() {
+				src.confidence = if hit.conditional {
+					"candidate"
+				} else {
+					"exact"
+				};
+			}
+			src.local_path = file;
 		} else if let Some(php) = dynamic_target(cfg, &repo_rel) {
 			// `x.js` that a RewriteRule serves from `x.php`
 			src.note = Some(format!(
@@ -366,6 +412,11 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 			src.local_path = Some(php);
 			src.confidence = "candidate";
 		}
+	} else if let Some((file, hit, probed)) = probe_rewrite(cfg, &web) {
+		// a variable has no value: a rule that accepts some value (`[1-9][0-9]*`) tells which file serves the URL
+		src.note = Some(rewrite_note(&probed, &hit, true));
+		src.local_path = Some(file);
+		src.confidence = "candidate";
 	}
 	src.resolved = Some(match (absolute, cfg.own_hosts.first()) {
 		(Some(abs), _) => abs,
@@ -379,6 +430,22 @@ fn resolve_own(src: &mut Src, path: String, absolute: Option<String>, cfg: &Conf
 	};
 	src.search_keys = keys_of(&web);
 	src.web_path = Some(web);
+}
+
+/// A relative URL (its variables without a value are probed) that a rewrite rule can take from some directory: the file and the remark.
+fn relative_by_rule(cfg: &Config, rel: &str) -> Option<(String, String)> {
+	let samples: &[&str] = if rel.contains('*') { &PROBES } else { &["x"] };
+	samples.iter().find_map(|sample| {
+		let tried = rel.replace('*', sample);
+		cfg
+			.rewrites
+			.apply_relative(&tried)
+			.into_iter()
+			.find_map(|hit| {
+				let file = rewrite_target(cfg, &hit)?;
+				Some((file, rewrite_note(&tried, &hit, true)))
+			})
+	})
 }
 
 /// A URL without a host and without a leading `/`: relative to the web root or to the file. Returns whether it is still fuzzy.
@@ -407,6 +474,21 @@ fn resolve_relative(src: &mut Src, rel: String, fuzzy: bool, cfg: &Config, file_
 	}
 	src.search_keys = keys_of(&rel);
 	src.own = true;
+	// a rewrite rule that the URL can match from some directory (the page that loads it is not known): a candidate
+	let by_rule = if found.is_empty() {
+		relative_by_rule(cfg, &rel)
+	} else {
+		None
+	};
+	if let Some((file, note)) = by_rule {
+		src.target = "exists";
+		src.local_path = Some(file.clone());
+		src.resolved = Some(file);
+		src.note = Some(note);
+		src.confidence = "candidate";
+		src.web_path = Some(rel);
+		return false;
+	}
 	if !rel.contains('*') && found.len() != 1 {
 		// the directory of a relative URL is the one of the page that loads it, which is not known here
 		src.reason = Some(if found.is_empty() {
@@ -481,11 +563,20 @@ fn resolve_url(
 	} else if url.starts_with('*') {
 		fuzzy = true;
 		src.search_keys = keys_of(&url);
+		// `<?= $id ?>/js/index.js`: the variable may be a directory of a relative URL, and a rule may take it
+		if let Some((file, note)) = relative_by_rule(cfg, &url) {
+			src.target = "exists";
+			src.own = true;
+			src.local_path = Some(file);
+			src.note = Some(note);
+			src.confidence = "candidate";
+			src.web_path = Some(url.clone());
+		}
 		src.resolved = Some(url);
 	} else {
 		fuzzy = resolve_relative(&mut src, url, fuzzy, cfg, file_rel);
 	}
-	if fuzzy {
+	if fuzzy && src.target != "exists" {
 		src.confidence = "fuzzy";
 	}
 	src
@@ -680,6 +771,89 @@ mod tests {
 		let s = run("https://code.x.com/\u{1}0\u{2}/h.js", &["$v['k']"], &[]);
 		assert_eq!(s.target, "unresolved");
 		assert_eq!(reason(&s), ("unknown_variable", "$v['k']".to_owned()));
+	}
+
+	/// A repository on disk with an .htaccess; returns the config and the template of the variables of the URL.
+	fn ruled(name: &str, rules: &str) -> Config {
+		let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("../../target/js-tags-tests")
+			.join(name);
+		let _ = std::fs::remove_dir_all(&dir);
+		for file in ["js/tc/tracking.php", "mansion/id/js/index.php"] {
+			let path = dir.join(file);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, "<?php\n").unwrap();
+		}
+		std::fs::write(dir.join(".htaccess"), rules).unwrap();
+		let root = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+		Config::from_json(&root, &serde_json::json!({}))
+	}
+
+	fn run_in(cfg: &Config, value: &str, vars: &[&str]) -> Src {
+		let mut tpl = Template::default();
+		tpl.vars = vars.iter().map(|s| (*s).to_owned()).collect();
+		resolve(value, &tpl, cfg, &HashMap::new(), "page.tpl")
+	}
+
+	#[test]
+	fn a_rewrite_rule_tells_which_file_serves_the_url() {
+		let cfg = ruled(
+			"rewrite-exact",
+			"RewriteRule ^js/tc/tracking\\.js$ js/tc/tracking.php [QSA,L]\n",
+		);
+		let s = run_in(&cfg, "/js/tc/tracking.js", &[]);
+		assert_eq!(s.target, "exists");
+		assert_eq!(s.local_path.as_deref(), Some("js/tc/tracking.php"));
+		assert_eq!(s.confidence, "exact");
+		assert!(
+			s.note.as_deref().unwrap().contains(".htaccess:1"),
+			"{:?}",
+			s.note
+		);
+	}
+
+	#[test]
+	fn a_rule_after_a_condition_is_only_a_candidate() {
+		let cfg = ruled(
+			"rewrite-cond",
+			"RewriteCond %{HTTP_USER_AGENT} iPhone\nRewriteRule ^js/tc/tracking\\.js$ js/tc/tracking.php\n",
+		);
+		let s = run_in(&cfg, "/js/tc/tracking.js", &[]);
+		assert_eq!((s.target, s.confidence), ("exists", "candidate"));
+		assert!(s.note.as_deref().unwrap().contains("RewriteCond"));
+	}
+
+	#[test]
+	fn a_rule_that_sends_the_url_to_a_missing_file_does_not_make_it_exist() {
+		let cfg = ruled("rewrite-gone", "RewriteRule ^js/old\\.js$ js/gone.php\n");
+		let s = run_in(&cfg, "/js/old.js", &[]);
+		assert_eq!(s.target, "missing");
+		assert!(s.note.as_deref().unwrap().contains("which does not exist"));
+	}
+
+	#[test]
+	fn a_variable_without_a_value_is_tried_against_the_rules_and_a_relative_url_from_their_beginning()
+	{
+		let cfg = ruled(
+			"rewrite-probe",
+			"RewriteRule ^mansion/([1-9][0-9]*)/js/index.js$ mansion/id/js/index.php?id=$1 [QSA,L]\n",
+		);
+		// `<?= $_item['id'] ?>/js/index.js`: relative, and the id has no value
+		let s = run_in(&cfg, "\u{1}0\u{2}/js/index.js", &["$_item['id']"]);
+		assert_eq!(s.target, "exists", "{:?}", s.reason);
+		assert_eq!(s.local_path.as_deref(), Some("mansion/id/js/index.php"));
+		assert_eq!(s.confidence, "candidate");
+		// the same as an absolute path
+		let s = run_in(&cfg, "/mansion/\u{1}0\u{2}/js/index.js", &["$_item['id']"]);
+		assert_eq!((s.target, s.confidence), ("exists", "candidate"));
+		assert_eq!(s.local_path.as_deref(), Some("mansion/id/js/index.php"));
+	}
+
+	#[test]
+	fn a_variable_that_no_rule_takes_stays_unresolved() {
+		let cfg = ruled("rewrite-none", "RewriteRule ^other/ other.php\n");
+		let s = run_in(&cfg, "/js/\u{1}0\u{2}.js", &["$x"]);
+		assert_eq!(reason(&s), ("unknown_variable", "$x".to_owned()));
 	}
 
 	#[test]

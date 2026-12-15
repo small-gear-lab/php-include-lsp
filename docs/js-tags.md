@@ -173,6 +173,9 @@ Added to the existing `.intelephense-inject.json`:
   `confidence` is `candidate`, and `search_keys` are still taken from the form with the variable as `*`, because history may hold other values. `$_root[url]`, `$_root["url"]` and `{$_root['url']}` are the same key.
   `scopes[].jsVars` overrides it below that path (the longest path wins), as `constants` do. A variable that is not listed becomes `*`
   in `resolved`, the record is `fuzzy`, and `search_keys` hold the fixed parts only.
+- `jsHtaccess`: the `.htaccess` files whose `RewriteRule`s say which file serves a URL that is not a file (repository-relative paths;
+  by default `<jsWebRoot>.htaccess`). Only what a rule does to the path is read (see "How a URL is resolved"). The files are read when
+  the settings are loaded, so a long-lived process (the daemon) needs a restart after a change.
 - `jsSamplePaths`: repository-relative directories (prefixes) that hold samples the product does not use; every tag below them gets
   `site_scope: "sample"`.
 - `jsClasses`: rules with `name`, `class`, and `host` and/or `path`. The first rule whose fields all match decides.
@@ -185,6 +188,23 @@ and any other is `unknown` (`no_rule`).
 
 A missing `x.js` is looked up as `x.js.php`, `x.php`, `x.js.tpl` (a RewriteRule may serve it). If one exists it becomes `local_path`,
 the record is `candidate`, and `route_note` says so.
+
+## How a URL is resolved
+
+For a URL of the site, in this order:
+
+1. the file exists at the web root (`jsWebRoot` + the path): `exists`;
+2. a `RewriteRule` of the `.htaccess` takes the path to a file that exists (`js/tc/tracking.js` to `js/tc/tracking.php`): `exists`,
+   and `route_note` says which rule (`.htaccess:844`). The confidence is `exact`, or `candidate` when a `RewriteCond` stands before the
+   rule (the condition is not evaluated). A rule that takes the URL to a file that does not exist leaves it `missing`, with the note;
+3. a URL with a variable that has no value, or a relative URL, that a rule can take when the variable is replaced by a sample (`1`, `a`)
+   and a relative URL is tried from the literal beginning of the rule (`<?= $id ?>/js/index.js` from `mansion/` is
+   `mansion/1/js/index.js`): `exists` with the confidence `candidate`. A rule whose group would take all of the URL (`^a1/(.*)$`) does not
+   count: it matches anything;
+4. a missing `x.js` that has `x.js.php`, `x.php` or `x.js.tpl` beside it, when no rule was found: `exists`, `candidate` (a guess).
+
+Redirects (`R`), `F`, `G`, `P` and a target with `%{...}` are not rules of this kind. What is after `?` or `#` is not part of the file,
+so a variable there does not matter.
 
 ## Status of the first version
 

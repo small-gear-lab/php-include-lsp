@@ -520,6 +520,7 @@ dependencies = [
 name = "js-tags"
 version = "0.1.0"
 dependencies = [
+ "fancy-regex",
  "include-index",
  "include-resolver",
  "serde_json",

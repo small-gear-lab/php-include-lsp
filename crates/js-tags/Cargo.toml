@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 include-index = { path = "../include-index" }
+fancy-regex = "0.21"
 include-resolver = { path = "../include-resolver" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 tree-sitter = "0.27"

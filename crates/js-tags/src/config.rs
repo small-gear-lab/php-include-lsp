@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::Rewrites;
+
 /// One rule of `jsClasses`: the first rule whose `host` and `path` both match decides the class.
 #[derive(Debug, Clone)]
 pub struct Rule {
@@ -28,6 +30,8 @@ pub struct Config {
 	pub rules: Vec<Rule>,
 	/// repository-relative directories (with a trailing slash) that hold templates and samples the product does not use
 	pub sample_paths: Vec<String>,
+	/// the `RewriteRule`s of the `.htaccess` files (`jsHtaccess`; by default the one of the web root)
+	pub rewrites: Rewrites,
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -98,9 +102,16 @@ impl Config {
 				Some((path, var_map(s.get("jsVars"))))
 			})
 			.collect();
+		let web_root = with_slash(cfg.get("jsWebRoot").and_then(Value::as_str).unwrap_or(""));
+		let htaccess = if cfg.get("jsHtaccess").is_some() {
+			strings(cfg.get("jsHtaccess"))
+		} else {
+			vec![format!("{web_root}.htaccess")]
+		};
 		Self {
 			root: root.to_owned(),
-			web_root: with_slash(cfg.get("jsWebRoot").and_then(Value::as_str).unwrap_or("")),
+			rewrites: Rewrites::load(root, &htaccess),
+			web_root,
 			own_hosts: strings(cfg.get("jsOwnHosts")),
 			vars: var_map(cfg.get("jsVars")),
 			scope_vars,
