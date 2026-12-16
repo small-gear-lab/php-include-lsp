@@ -388,7 +388,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "include-client"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "include-daemon"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "include-client",
  "include-index",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "include-index"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "include-resolver",
  "indexmap",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "include-mcp"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "include-client",
  "include-resolver",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "include-resolver"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "fancy-regex",
  "glob",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "js-lsp-proxy"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "include-client",
  "js-tags",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "js-tags"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "fancy-regex",
  "include-index",
@@ -553,7 +553,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lsp-client"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -629,7 +629,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "php-include-lsp"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "include-client",
  "include-resolver",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "php-lsp-mcp"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "php-scope"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "streaming-iterator",
  "tree-sitter",
