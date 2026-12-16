@@ -8,6 +8,8 @@ use crate::template::{CLOSE, OPEN};
 pub enum Kind {
 	Script,
 	Link,
+	/// `<img>` that is a measurement pixel: 1x1 (or 0x0, or hidden), see `is_pixel`
+	Pixel,
 }
 
 #[derive(Debug)]
@@ -125,6 +127,41 @@ fn read_attrs(text: &str, start: usize) -> Option<(RawAttrs, usize)> {
 	Some((attrs, i))
 }
 
+/// `1`, `0`, `1px`, `0px` (a placeholder or any other value is not a pixel size)
+fn is_pixel_size(value: &str) -> bool {
+	matches!(value.trim().trim_end_matches("px"), "0" | "1")
+}
+
+/// An `<img>` that is there to be requested, not to be seen: it has a `src`, and it is 1x1 or 0x0 (`width` and `height`),
+/// or its style is `display:none` / `visibility:hidden` / a width and a height of 0 or 1px.
+fn is_pixel(hit: &Hit) -> bool {
+	if hit.attr("src").is_none_or(|s| s.trim().is_empty()) {
+		return false;
+	}
+	if let (Some(w), Some(h)) = (hit.attr("width"), hit.attr("height"))
+		&& is_pixel_size(w)
+		&& is_pixel_size(h)
+	{
+		return true;
+	}
+	let style: String = hit
+		.attr("style")
+		.unwrap_or("")
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.collect::<String>()
+		.to_ascii_lowercase();
+	let size = |prop: &str| {
+		style
+			.split(';')
+			.find_map(|d| d.strip_prefix(prop))
+			.is_some_and(is_pixel_size)
+	};
+	style.contains("display:none")
+		|| style.contains("visibility:hidden")
+		|| (size("width:") && size("height:"))
+}
+
 /// Read the tag that starts with the `<` at `at`.
 fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 	let bytes = text.as_bytes();
@@ -134,6 +171,8 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 		(Kind::Script, 6)
 	} else if starts_with_ci(rest, "link") {
 		(Kind::Link, 4)
+	} else if starts_with_ci(rest, "img") {
+		(Kind::Pixel, 3)
 	} else {
 		return None;
 	};
@@ -155,6 +194,9 @@ fn parse_tag(text: &str, at: usize) -> Option<Hit> {
 		attrs,
 		body: None,
 	};
+	if kind == Kind::Pixel && !is_pixel(&hit) {
+		return None;
+	}
 	if kind == Kind::Script && !hit.has_attr("src") {
 		let lower = text[i..].to_ascii_lowercase();
 		let close = lower.find("</script").map_or(len, |p| i + p);
@@ -288,6 +330,24 @@ mod tests {
 			.filter_map(|h| h.attr("src").map(str::to_owned))
 			.collect();
 		assert_eq!(found, ["/js/a.js", "/js/b.js", "/js/c.js"]);
+	}
+
+	#[test]
+	fn only_measurement_pixels_of_img_are_read() {
+		let text = "<img src=\"https://t.example/p.gif\" width=\"1\" height=\"1\"><img src=\"/a.png\" width=\"100\" height=\"1\">\
+			<img src=\"//x.example/c\" style=\"display: none\"><img style=\"width:0;height:0\" src=\"//y.example/z\"><img src=\"/b.png\">";
+		let found: Vec<_> = scan_tags(text)
+			.iter()
+			.map(|h| (h.kind, h.attr("src").unwrap().to_owned()))
+			.collect();
+		assert_eq!(
+			found,
+			[
+				(Kind::Pixel, "https://t.example/p.gif".to_owned()),
+				(Kind::Pixel, "//x.example/c".to_owned()),
+				(Kind::Pixel, "//y.example/z".to_owned()),
+			]
+		);
 	}
 
 	#[test]

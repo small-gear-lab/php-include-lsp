@@ -59,6 +59,7 @@ The values are meant to be read as they are. The MCP tool description and the JS
 | `php_file_contents` | PHP reads a file into the page (`file_get_contents(G_TPL_PATH . 'x.js')`, also inside `sprintf('<script>%s</script>', ...)`): the file is part of the page, as when it is included. `src.local_path` is the file |
 | `document_write` | `document.write('<script src=...>')` inside JavaScript |
 | `dom_create_element` | `document.createElement('script')` |
+| `tpl_beacon_pixel` | a measurement pixel written directly in a template: an `<img>` that is 1x1 or 0x0 (`width` and `height`) or hidden (`display:none`, `visibility:hidden`, a width and a height of 0 or 1px style), with `kind: "beacon-pixel"`. Only a pixel of another host (or one whose URL is not known) is a record; a 1x1 image of this site is a spacer. In PHP strings the route is the usual `php_string_tag` / `php_array_push`, the `kind` is still `beacon-pixel`. It has `src` (`host`, `search_keys`) like a script, so `find_js_tags` finds it by host |
 | `inline_script` | `<script>` without `src` |
 | `event_attr` | `on*=` attributes and `href="javascript:..."` |
 | `dynamic_js_file` | the JS file is itself PHP/tpl (`x.js.php`, `x.js.tpl`) |

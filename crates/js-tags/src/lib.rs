@@ -320,6 +320,12 @@ fn records_of(
 			record.kind = "link";
 			record.rel = hit.attr("rel").map(|r| tpl.restore(r));
 		}
+		if hit.kind == Kind::Pixel {
+			record.kind = "beacon-pixel";
+			if route == "tpl_script_tag" {
+				record.route = "tpl_beacon_pixel";
+			}
+		}
 		let url = if hit.kind == Kind::Link {
 			hit.attr("href")
 		} else {
@@ -327,6 +333,12 @@ fn records_of(
 		};
 		if let Some(url) = url {
 			let src = resolve(url, tpl, ctx.cfg, &ctx.vars, ctx.file);
+			// a 1x1 image of this site is a spacer, not a measurement: only what another host serves (or what is not known) is kept
+			if hit.kind == Kind::Pixel
+				&& (src.own || !matches!(src.target, "external" | "unresolved" | "partial"))
+			{
+				return;
+			}
 			let (class, reason) = classify(&src, ctx.cfg);
 			record.route_note.clone_from(&src.note);
 			record.target_status = src.target;
@@ -505,7 +517,7 @@ fn scan_pushed_calls(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 				// CSS (`<style>`) is neither a script nor a link
 				let text = src[expr.byte_range()].to_ascii_lowercase();
 				if explained
-					|| ["<script", "<link", "<style"]
+					|| ["<script", "<link", "<img", "<style"]
 						.iter()
 						.any(|tag| text.contains(tag))
 				{
@@ -620,7 +632,7 @@ fn scan_php_strings(ctx: &Ctx, src: &str, tree: &Tree, out: &mut Vec<Record>) {
 		) || concatenation
 		{
 			let text = src[node.byte_range()].to_ascii_lowercase();
-			if text.contains("<script") || text.contains("<link") {
+			if text.contains("<script") || text.contains("<link") || text.contains("<img") {
 				let mut tpl = Template::default();
 				eval_expr(node, src, &mut tpl);
 				let pos = node.start_position();
@@ -750,7 +762,7 @@ pub fn analyze(cfg: &Config, rel: &str, src: &str) -> Analysis {
 	};
 	let mut out = Vec::new();
 	let lower = src.to_ascii_lowercase();
-	let has_tags = lower.contains("<script") || lower.contains("<link");
+	let has_tags = lower.contains("<script") || lower.contains("<link") || lower.contains("<img");
 	// the arrays the settings name: the variable (`$_header` of `$_header['js']`) tells whether the file may push onto one
 	let has_pushes = ctx
 		.cfg
@@ -920,6 +932,36 @@ mod tests {
 			&serde_json::json!({"jsVendorPaths": ["libs"], "jsSamplePaths": ["sample"]}),
 		);
 		scan_source(&cfg, "page.php", src)
+	}
+
+	#[test]
+	fn a_measurement_pixel_is_a_record_of_its_own_kind_and_a_spacer_is_not() {
+		let records = php(
+			"<img src=\"https://t.example/p.gif?x=1\" width=\"1\" height=\"1\" alt=\"\">\n\
+			 <img src=\"/img/spacer.gif\" width=\"1\" height=\"1\">\n\
+			 <img src=\"https://t.example/photo.jpg\" width=\"300\" height=\"200\">\n",
+		);
+		let found: Vec<(&str, &str, Option<&str>, Vec<String>)> = records
+			.iter()
+			.map(|r| {
+				let src = r.src.as_ref().unwrap();
+				(
+					r.kind,
+					r.route,
+					src.host.as_deref(),
+					src.search_keys.clone(),
+				)
+			})
+			.collect();
+		assert_eq!(
+			found,
+			[(
+				"beacon-pixel",
+				"tpl_beacon_pixel",
+				Some("t.example"),
+				vec!["t.example/p.gif".to_owned()]
+			)]
+		);
 	}
 
 	#[test]
